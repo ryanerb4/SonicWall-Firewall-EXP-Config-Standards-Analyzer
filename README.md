@@ -28,7 +28,8 @@ Repo: https://github.com/ryanerb4/SonicWall-Firewall-EXP-Config-Standards-Analyz
 git clone https://github.com/ryanerb4/SonicWall-Firewall-EXP-Config-Standards-Analyzer.git
 cd SonicWall-Firewall-EXP-Config-Standards-Analyzer
 ```
-Python 3 only — no third-party packages required.
+Either download or build the single executable (next sections), or run the
+Python scripts: Python 3 only, no third-party packages required.
 
 ## What the reports look like
 The repo ships a **fictional sample data set**: three firewalls for an invented
@@ -58,6 +59,46 @@ Click a thumbnail for the full-page capture:
 | [<img src="samples/screenshots/findings.png" width="440" alt="Findings report">](samples/screenshots/findings.png) | [<img src="samples/screenshots/differences.png" width="440" alt="Differences report">](samples/screenshots/differences.png) |
 | **Remediation tickets** (steps, why, standard) | **Web app home** (analysis history) |
 | [<img src="samples/screenshots/remediation.png" width="440" alt="Remediation tickets report">](samples/screenshots/remediation.png) | [<img src="samples/screenshots/app-home.png" width="440" alt="Web app home screen">](samples/screenshots/app-home.png) |
+
+## Single executable (Windows / macOS), no Python needed
+The whole tool is also available as one native Go executable. It contains the
+parser, the audit engine, the report builder, the web app and SQLite, so there
+is nothing to install. Double-click it and the web app opens in your browser.
+It produces the same reports as the Python version, byte for byte.
+
+Build (needs Go 1.26+):
+```
+./build.sh
+```
+| File | Platform |
+|---|---|
+| `dist/SonicWallAudit.exe` | Windows x64 |
+| `dist/SonicWallAudit-arm64.exe` | Windows on ARM |
+| `dist/SonicWallAudit-mac` | macOS universal (Apple Silicon + Intel) |
+
+To build only the Windows x64 file by hand:
+```
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o dist/SonicWallAudit.exe .
+```
+
+Data (analyses, settings, `compliance_rules.json`) is stored in
+`%LOCALAPPDATA%\SonicWallAudit` on Windows and
+`~/Library/Application Support/SonicWallAudit` on macOS. The policy file is
+written there on first run and your edits to it are kept. Options:
+
+| Command | What it does |
+|---|---|
+| `SonicWallAudit.exe` | Start the web app and open the browser |
+| `SonicWallAudit.exe -data <folder>` | Keep the data in another folder |
+| `SonicWallAudit.exe -no-browser` | Start the web app without opening the browser |
+| `SonicWallAudit.exe compare` | No web UI: read `input/`, write the reports to `output/` |
+| `SonicWallAudit.exe compare -in <dir> -out <dir> -data <dir> -rules <file>` | The same, with explicit folders |
+
+Keep the console window open while you use the app. Closing it stops the app.
+
+The binaries aren't signed by a developer certificate. On macOS, right-click and
+choose **Open** the first time, or run `xattr -d com.apple.quarantine SonicWallAudit-mac`.
+On Windows, SmartScreen may ask you to click **More info → Run anyway**.
 
 ## Web app (recommended)
 ```
@@ -146,6 +187,8 @@ Spot-check against the firewall UI (Security Services → Geo-IP Filter).
 - `sonicwall_compare.py` — main tool (parse → SQLite → reports)
 - `exp_parser.py` — decodes SonicOS 7.x EXP (zip → base64 → `key=value`)
 - `inspect_exp.py` — format detector (diagnostic only)
+- `*.go`, `go.mod`, `build.sh` — the same tool as a single native executable
+  (`templates.go` holds the page and report templates)
 - `data/decoded/*.txt` — human-readable dump of each config
 - `data/sonicwall.db` — SQLite of parsed zones / interfaces / mgmt rules
 

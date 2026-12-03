@@ -7,3 +7,6 @@ output/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Go launcher build output
+dist/
