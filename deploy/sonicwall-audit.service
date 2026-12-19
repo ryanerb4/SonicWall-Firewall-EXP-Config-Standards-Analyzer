@@ -1,0 +1,36 @@
+# systemd unit for the SonicWall EXP audit app on a Linux server.
+# Install:  sudo cp deploy/sonicwall-audit.service /etc/systemd/system/
+#           sudo systemctl daemon-reload && sudo systemctl enable --now sonicwall-audit
+# The app listens on localhost only; Caddy (deploy/Caddyfile) serves it over
+# HTTPS. Restarting the service stops a run that is in progress.
+[Unit]
+Description=SonicWall EXP audit app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=swaudit
+Group=swaudit
+WorkingDirectory=/opt/sonicwall-audit
+# Optional: MSW_API_KEY=... (otherwise paste the key in the app once; it is
+# kept in /opt/sonicwall-audit/data/secrets/msw_api_key, mode 0600)
+EnvironmentFile=-/etc/sonicwall-audit.env
+ExecStart=/usr/bin/python3 /opt/sonicwall-audit/app.py --host 127.0.0.1 --port 8765 --require-login --no-browser
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+# Hardening: the app may only write its data folder
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/sonicwall-audit/data
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -18,7 +18,10 @@ Everything stays local: uploads, decoded configs, per-analysis SQLite DBs and
 reports live under data/analyses/<id>/. No dependencies beyond the stdlib.
 """
 
+import argparse
 import base64
+import hashlib
+import hmac
 import html
 import json
 import os
@@ -31,6 +34,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -145,6 +149,7 @@ header{background:#0b2540;color:#fff;padding:18px 28px;display:flex;
 header h1{margin:0;font-size:19px}
 header a{color:#9fc3ec;text-decoration:none;font-size:13px}
 header .sub{opacity:.75;font-size:13px}
+header .who{font-size:12.5px;color:#c9dbef;margin-right:14px}
 div.topnav{display:flex;gap:4px;align-items:baseline;margin-left:10px}
 div.topnav a{color:#c9dbef;font-size:14px;padding:4px 10px;border-radius:6px}
 div.topnav a:hover{background:rgba(255,255,255,.08);color:#fff}
@@ -337,6 +342,12 @@ def page(title, body, header_extra=""):
     spacer = "" if "flex:1" in header_extra else "<span style='flex:1'></span>"
     gear = ("<a href='/settings' title='Settings' "
             "style='font-size:17px'>&#9881;</a>")
+    who = getattr(CURRENT, "user", None)
+    if who:
+        gear = (f"<span class='who'>{esc(who)} · <a href='#' onclick=\""
+                "fetch('/logout',{method:'POST'}).then(function(){"
+                "location='/login'});return false\">sign out</a></span>"
+                + gear)
     nav = ("<div class='topnav'><a href='/' data-p='/'>Dashboard</a>"
            "<a href='/companies' data-p='/compan'>Companies</a>"
            "<a href='/standards' data-p='/standards'>Standards</a>"
@@ -827,7 +838,7 @@ def home_page():
    <div id='frkey' style='display:none;margin-top:12px'>
     <label>New MySonicWall API key</label>
     <input type='password' id='frkeyin' autocomplete='off'
-      placeholder='Paste the key (saved in this Mac’s Keychain)'
+      placeholder='Paste the key (it will be saved securely)'
       style='width:100%;padding:9px 11px;border:1px solid #cdd5dd;
       border-radius:6px;font-size:14px;margin-top:6px'>
    </div>
@@ -1740,38 +1751,83 @@ SESSION_TTL = 7 * 3600
 JOBS = {}                # job id -> {"log", "status", "analysis", "error"}
 COMPANIES_DIR = os.path.join("data", "companies")
 
-# The MySonicWall API key is kept in the macOS Keychain (never in a file or
-# the database). Other platforms: the key is entered per session.
+# Where the MySonicWall API key is kept (never in the database or a log):
+#   1. MSW_API_KEY environment variable — set by the server's service config
+#      (read-only from the app);
+#   2. macOS Keychain — on a Mac;
+#   3. otherwise a file only the app's user can read: data/secrets/
+#      msw_api_key (folder 0700, file 0600).
 KC_SERVICE = "AuditHat SonicWall NSM API key"
 KC_ACCOUNT = "mysonicwall"
+SECRETS_DIR = os.path.join("data", "secrets")
+KEY_FILE = os.path.join(SECRETS_DIR, "msw_api_key")
+
+
+def _key_backend():
+    if os.environ.get("MSW_API_KEY", "").strip():
+        return "env"
+    if sys.platform == "darwin" and shutil.which("security") and \
+            os.environ.get("SWAUDIT_KEY_STORE", "") != "file":
+        return "keychain"
+    return "file"
+
+
+def key_store_label():
+    return {"env": "the server's configuration (MSW_API_KEY)",
+            "keychain": "this Mac's Keychain",
+            "file": "a protected file on this server"}[_key_backend()]
 
 
 def kc_available():
-    return sys.platform == "darwin" and shutil.which("security") is not None
+    """Can the app save a key the user pastes?"""
+    return _key_backend() != "env"
 
 
 def kc_get():
-    if not kc_available():
+    b = _key_backend()
+    if b == "env":
+        return os.environ["MSW_API_KEY"].strip()
+    if b == "keychain":
+        r = subprocess.run(["security", "find-generic-password", "-s",
+                            KC_SERVICE, "-a", KC_ACCOUNT, "-w"],
+                           capture_output=True, text=True)
+        return (r.stdout.strip() or None) if r.returncode == 0 else None
+    try:
+        with open(KEY_FILE) as fh:
+            return fh.read().strip() or None
+    except OSError:
         return None
-    r = subprocess.run(["security", "find-generic-password", "-s",
-                        KC_SERVICE, "-a", KC_ACCOUNT, "-w"],
-                       capture_output=True, text=True)
-    return r.stdout.strip() or None if r.returncode == 0 else None
 
 
 def kc_set(key):
-    if not kc_available():
+    b = _key_backend()
+    if b == "env":
         return False
-    r = subprocess.run(["security", "add-generic-password", "-U", "-s",
-                        KC_SERVICE, "-a", KC_ACCOUNT, "-w", key],
-                       capture_output=True, text=True)
-    return r.returncode == 0
+    if b == "keychain":
+        r = subprocess.run(["security", "add-generic-password", "-U", "-s",
+                            KC_SERVICE, "-a", KC_ACCOUNT, "-w", key],
+                           capture_output=True, text=True)
+        return r.returncode == 0
+    os.makedirs(SECRETS_DIR, mode=0o700, exist_ok=True)
+    os.chmod(SECRETS_DIR, 0o700)
+    tmp = KEY_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(key.strip())
+    os.replace(tmp, KEY_FILE)
+    return True
 
 
 def kc_delete():
-    if kc_available():
+    b = _key_backend()
+    if b == "keychain":
         subprocess.run(["security", "delete-generic-password", "-s",
                         KC_SERVICE, "-a", KC_ACCOUNT], capture_output=True)
+    elif b == "file":
+        try:
+            os.remove(KEY_FILE)
+        except OSError:
+            pass
 
 
 def _session(sid):
@@ -1790,7 +1846,7 @@ def _new_session(**kw):
 
 def _sign_in(data, log):
     """Build an NSM sign-in from a request: an API key (typed, or the one
-    saved in the Keychain) or username + password + 2FA. Returns a session
+    saved securely) or username + password + 2FA. Returns a session
     dict (not yet stored)."""
     mode = data.get("mode") or "key"
     if mode == "key":
@@ -1801,7 +1857,7 @@ def _sign_in(data, log):
         acct.tenants()                        # validates the key
         if data.get("key") and data.get("remember"):
             if not kc_set(key):
-                log("(could not save the key in the Keychain)")
+                log("(could not save the key)")
         return {"kind": "key", "acct": acct,
                 "label": "MySonicWall API key"}
     user, pw = (data.get("user") or "").strip(), data.get("password") or ""
@@ -1891,8 +1947,8 @@ def companies_page():
       style='width:100%;padding:9px 11px;border:1px solid #cdd5dd;
       border-radius:6px;font-size:14px;box-sizing:border-box'>
     <label style='display:inline;font-weight:400;font-size:13px'>
-      <input type='checkbox' id='remember' checked> Remember it in this
-      Mac's Keychain</label>
+      <input type='checkbox' id='remember' checked> Remember it in
+      {esc(key_store_label())}</label>
   </div>
   <p id='grpmsg' class='muted' style='margin:0 0 10px'></p>
   <div id='grplist'></div>
@@ -2102,7 +2158,7 @@ async function poll(id){
     setTimeout(function(){location='/analysis/'+j.analysis;},1200);}
   else{lg.textContent+='\n\nFAILED: '+(j.error||'unknown error');}}
 async function forgetKey(){
-  if(!confirm('Remove the saved MySonicWall API key from this Mac’s Keychain?'))return;
+  if(!confirm('Remove the saved MySonicWall API key?'))return;
   await post('/api/nsm/forget',{});location.reload();}
 async function delCompany(){
   if(!confirm('Delete this company? Its past analyses are kept (they move to the ad-hoc list).'))return;
@@ -2116,16 +2172,18 @@ setMode(MODE);
 
 
 def _signin_panel(c):
-    """Sign-in options: saved API key (Keychain) / paste a key / password."""
+    """Sign-in options: saved API key / paste a key / password."""
     has_key = kc_get() is not None
     remember = ("<label style='display:inline;font-weight:400;font-size:13px'>"
                 "<input type='checkbox' id='remember' checked> Remember it in "
-                "this Mac's Keychain</label>") if kc_available() else (
-        "<small class='muted'>(used for this session only)</small>")
+                f"{esc(key_store_label())}</label>") if kc_available() else (
+        "<small class='muted'>(the saved key is set in the server's "
+        "configuration; this one is used for this session only)</small>")
     saved = (f"""<div id='m_saved'><p style='margin:0'>&#128273; Using the
-  <b>MySonicWall API key saved in the Keychain</b>.
-  <a href='#' onclick="setMode('key');return false">use a different key</a> ·
-  <a href='#' onclick='forgetKey();return false' class='err'>forget key</a>
+  <b>MySonicWall API key saved in {esc(key_store_label())}</b>.
+  <a href='#' onclick="setMode('key');return false">use a different key</a>
+  {"· <a href='#' onclick='forgetKey();return false' class='err'>forget "
+   "key</a>" if kc_available() else ""}
   </p></div>""" if has_key else "")
     return f"""
 <div class='panel'>
@@ -2737,17 +2795,189 @@ def _run_company(job, c, sess, data):
     conn.close()
 
 
+# ---------------------------------------------------------------------------
+# Web login (for running on a server)
+# ---------------------------------------------------------------------------
+# Accounts live in data/users.json (scrypt password hashes, file 0600) and
+# are managed from the command line:  python3 app.py adduser NAME
+# Once any account exists — or the app runs with --require-login / on a
+# non-loopback address — every page and API call needs a signed-in user.
+USERS_FILE = os.path.join("data", "users.json")
+WEB_SESSIONS = {}                    # token -> {"user", "t"}
+WEB_TTL = 12 * 3600                  # idle sign-out
+LOGIN_FAILS = {}                     # "u:name" / "ip:addr" -> [timestamps]
+LOCK_MAX, LOCK_WINDOW, LOCK_MINUTES = 10, 15 * 60, 60
+MIN_PASSWORD = 14
+AUTH = {"forced": False}
+COOKIE = "swaudit_sid"
+CURRENT = threading.local()          # .user for the request being served
+_AUTH_LOCK = threading.Lock()
+
+
+def _load_users():
+    try:
+        with open(USERS_FILE) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_users(users):
+    os.makedirs(os.path.dirname(USERS_FILE), exist_ok=True)
+    tmp = USERS_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(users, fh, indent=1)
+    os.replace(tmp, USERS_FILE)
+
+
+def _pw_hash(pw, salt):
+    return hashlib.scrypt(pw.encode(), salt=salt, n=2 ** 15, r=8, p=1,
+                          maxmem=64 * 1024 * 1024, dklen=32)
+
+
+def set_password(user, pw):
+    salt = secrets.token_bytes(16)
+    users = _load_users()
+    users[user] = {"salt": salt.hex(), "hash": _pw_hash(pw, salt).hex(),
+                   "changed": datetime.now().strftime("%Y-%m-%d %H:%M")}
+    _save_users(users)
+
+
+def check_password(user, pw):
+    u = _load_users().get(user)
+    if not u:
+        _pw_hash(pw, b"0" * 16)          # same cost when the user is unknown
+        return False
+    return hmac.compare_digest(_pw_hash(pw, bytes.fromhex(u["salt"])),
+                               bytes.fromhex(u["hash"]))
+
+
+def auth_required():
+    return AUTH["forced"] or bool(_load_users())
+
+
+def password_problem(pw):
+    """The app's own standard: 14+ characters and 3 of 4 character types."""
+    if len(pw) < MIN_PASSWORD:
+        return f"use at least {MIN_PASSWORD} characters"
+    kinds = sum(bool(re.search(p, pw)) for p in
+                (r"[a-z]", r"[A-Z]", r"[0-9]", r"[^A-Za-z0-9]"))
+    if kinds < 3:
+        return ("mix at least 3 of: lowercase, uppercase, digits, "
+                "symbols")
+    return None
+
+
+def _locked(keys):
+    now = time.time()
+    with _AUTH_LOCK:
+        for k in keys:
+            fails = [t for t in LOGIN_FAILS.get(k, [])
+                     if now - t < LOCK_MINUTES * 60]
+            LOGIN_FAILS[k] = fails
+            recent = [t for t in fails if now - t < LOCK_WINDOW]
+            if len(recent) >= LOCK_MAX:
+                return int((max(fails) + LOCK_MINUTES * 60 - now) / 60) + 1
+    return 0
+
+
+def _fail(keys):
+    with _AUTH_LOCK:
+        for k in keys:
+            LOGIN_FAILS.setdefault(k, []).append(time.time())
+
+
+def login_page(nxt="/"):
+    b = brand()
+    body = f"""
+<main style='max-width:380px;margin-top:8vh'>
+<div class='panel'>
+  <h3 style='font-size:17px'>Sign in</h3>
+  <label>User name</label>
+  <input id='u' autocomplete='username' autofocus>
+  <label style='margin-top:10px'>Password</label>
+  <input id='p' type='password' autocomplete='current-password'>
+  <p id='msg' class='err' style='min-height:1em;margin:10px 0'></p>
+  <button class='btn' id='go' style='width:100%'>Sign in</button>
+</div>
+</main>
+<script>
+var NEXT={json.dumps(nxt)};
+async function go(){{
+  var b=document.getElementById('go');b.disabled=true;
+  var r=await fetch('/login',{{method:'POST',
+    headers:{{'Content-Type':'application/json'}},
+    body:JSON.stringify({{user:document.getElementById('u').value.trim(),
+      password:document.getElementById('p').value}})}});
+  var j=await r.json();b.disabled=false;
+  if(j.ok){{location=NEXT;return;}}
+  document.getElementById('p').value='';
+  document.getElementById('msg').textContent=j.error||'Sign-in failed';}}
+document.getElementById('go').onclick=go;
+document.getElementById('p').onkeydown=function(e){{
+  if(e.key==='Enter')go();}};
+</script>
+<style>main input{{width:100%;padding:9px 11px;border:1px solid #cdd5dd;
+border-radius:6px;font-size:14px;margin-top:4px}}
+main label{{display:block;font-size:13px;font-weight:600}}</style>"""
+    return (f"<!doctype html><meta charset='utf-8'><title>Sign in — "
+            f"{esc(b['name'])}</title>{APP_CSS}<header><h1>"
+            f"{esc(b['name'])}</h1><span class='sub'>SonicWall EXP Audit"
+            f"</span></header>{body}")
+
+
+def users_cli(argv):
+    """python3 app.py adduser|passwd|deluser NAME  /  users"""
+    import getpass
+    cmd = argv[0]
+    if cmd == "users":
+        for name, u in sorted(_load_users().items()):
+            print(f"{name}   (password set {u.get('changed', '?')})")
+        return
+    if len(argv) < 2 or not re.fullmatch(r"[A-Za-z0-9._@-]{2,64}", argv[1]):
+        raise SystemExit(f"usage: app.py {cmd} NAME  (letters, digits, "
+                         "._@- only)")
+    name = argv[1]
+    users = _load_users()
+    if cmd == "deluser":
+        if users.pop(name, None) is None:
+            raise SystemExit(f"no such user: {name}")
+        _save_users(users)
+        print(f"Deleted {name}.")
+        return
+    if cmd == "adduser" and name in users:
+        raise SystemExit(f"{name} exists — use: app.py passwd {name}")
+    if cmd == "passwd" and name not in users:
+        raise SystemExit(f"no such user: {name}")
+    pw = getpass.getpass(f"Password for {name}: ")
+    bad = password_problem(pw)
+    if bad:
+        raise SystemExit(f"Password not accepted: {bad}.")
+    if getpass.getpass("Again: ") != pw:
+        raise SystemExit("Passwords do not match.")
+    set_password(name, pw)
+    print(f"{'Added' if cmd == 'adduser' else 'Updated'} {name}.")
+
+
+def _origin_ok(handler):
+    """A browser POST must come from this app's own pages (blocks other
+    web pages from driving it). Works behind an HTTPS reverse proxy."""
+    origin = handler.headers.get("Origin")
+    if not origin:
+        return True                       # not a browser cross-site request
+    host = handler.headers.get("X-Forwarded-Host") or \
+        handler.headers.get("Host") or ""
+    return origin in (f"http://{host}", f"https://{host}")
+
+
 def _same_origin(handler):
     """JSON-only + same-origin check for the NSM/company endpoints, so a web
     page elsewhere cannot drive them through the browser."""
     ctype = (handler.headers.get("Content-Type") or "").split(";")[0].strip()
     if ctype != "application/json":
         return False
-    origin = handler.headers.get("Origin")
-    if origin:
-        host = handler.headers.get("Host") or ""
-        return origin in (f"http://{host}",)
-    return True
+    return _origin_ok(handler)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2765,10 +2995,89 @@ class Handler(BaseHTTPRequestHandler):
         if ctype.startswith(("text/html", "application/json")) and \
                 not any(k.lower() == "cache-control" for k in (headers or {})):
             self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "same-origin")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
+
+    def _client_ip(self):
+        ip = self.client_address[0]
+        fwd = self.headers.get("X-Forwarded-For")
+        if fwd and ip in ("127.0.0.1", "::1"):     # our reverse proxy
+            ip = fwd.split(",")[0].strip()
+        return ip
+
+    def _https(self):
+        return (self.headers.get("X-Forwarded-Proto") == "https"
+                or os.environ.get("SWAUDIT_SECURE_COOKIE") == "1")
+
+    def _user(self):
+        raw = self.headers.get("Cookie") or ""
+        m = re.search(rf"(?:^|;\s*){COOKIE}=([A-Za-z0-9_-]+)", raw)
+        if not m:
+            return None
+        s_ = WEB_SESSIONS.get(m.group(1))
+        if not s_ or time.time() - s_["t"] > WEB_TTL \
+                or s_["user"] not in _load_users():
+            WEB_SESSIONS.pop(m.group(1), None)
+            return None
+        s_["t"] = time.time()
+        return s_["user"]
+
+    def _gate(self, path):
+        """True if the request may go on; otherwise sends sign-in."""
+        CURRENT.user = None
+        if not auth_required() or path == "/login":
+            return True
+        user = self._user()
+        if user:
+            CURRENT.user = user
+            return True
+        if path.startswith("/api/") or self.command == "POST":
+            self._json({"error": "Signed out — reload the page and sign "
+                                 "in."}, 401)
+        else:
+            nxt = self.path if self.path.startswith("/") and \
+                not self.path.startswith("//") else "/"
+            self._send("", 303, headers={
+                "Location": "/login?next=" + urllib.parse.quote(nxt)})
+        return False
+
+    def _login(self, body):
+        try:
+            data = json.loads(body or b"{}")
+        except ValueError:
+            data = {}
+        user = str(data.get("user") or "")[:64]
+        keys = [f"u:{user.lower()}", f"ip:{self._client_ip()}"]
+        wait = _locked(keys)
+        if wait:
+            return self._json({"error": "Too many failed sign-ins — try "
+                                        f"again in {wait} min."}, 429)
+        if not check_password(user, str(data.get("password") or "")):
+            _fail(keys)
+            print(f"[auth] failed sign-in for '{user}' from "
+                  f"{self._client_ip()}", flush=True)
+            return self._json({"error": "Wrong user name or password."}, 401)
+        tok = secrets.token_urlsafe(32)
+        WEB_SESSIONS[tok] = {"user": user, "t": time.time()}
+        print(f"[auth] {user} signed in from {self._client_ip()}", flush=True)
+        ck = (f"{COOKIE}={tok}; Path=/; HttpOnly; SameSite=Strict"
+              + ("; Secure" if self._https() else ""))
+        return self._send(json.dumps({"ok": True}), 200, "application/json",
+                          {"Set-Cookie": ck})
+
+    def _logout(self):
+        raw = self.headers.get("Cookie") or ""
+        m = re.search(rf"(?:^|;\s*){COOKIE}=([A-Za-z0-9_-]+)", raw)
+        if m:
+            WEB_SESSIONS.pop(m.group(1), None)
+        return self._send(json.dumps({"ok": True}), 200, "application/json",
+                          {"Set-Cookie": f"{COOKIE}=; Path=/; Max-Age=0; "
+                                         "HttpOnly; SameSite=Strict"})
 
     def _json(self, obj, code=200):
         self._send(json.dumps(obj), code, "application/json")
@@ -2786,6 +3095,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             path = self.path.split("?", 1)[0]
+            if not self._gate(path):
+                return
+            if path == "/login":
+                if not auth_required() or self._user():
+                    return self._send("", 303, headers={"Location": "/"})
+                q = urllib.parse.parse_qs(self.path.partition("?")[2])
+                nxt = (q.get("next") or ["/"])[0]
+                if not nxt.startswith("/") or nxt.startswith("//"):
+                    nxt = "/"
+                return self._send(login_page(nxt))
             if path == "/":
                 return self._send(home_page())
             if path == "/new":
@@ -2856,6 +3175,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             path = self.path.split("?", 1)[0]
             body = self._read_body()
+            if not _origin_ok(self):
+                return self._json({"error": "forbidden"}, 403)
+            if path == "/login":
+                return self._login(body)
+            if path == "/logout":
+                return self._logout()
+            if not self._gate(path):
+                return
             if path.startswith(("/api/nsm/", "/api/company/",
                                 "/api/companies/")):
                 if not _same_origin(self):
@@ -2905,22 +3232,52 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("adduser", "passwd", "deluser",
+                                             "users"):
+        return users_cli(sys.argv[1:])
+    ap = argparse.ArgumentParser(description="SonicWall EXP audit app")
+    ap.add_argument("--host", default=os.environ.get("SWAUDIT_HOST", HOST),
+                    help="address to listen on (default 127.0.0.1)")
+    ap.add_argument("--port", type=int,
+                    default=int(os.environ.get("SWAUDIT_PORT") or 0) or None,
+                    help="port (default: first free from 8765)")
+    ap.add_argument("--require-login", action="store_true",
+                    default=os.environ.get("SWAUDIT_REQUIRE_LOGIN") == "1",
+                    help="always require sign-in (use on a server)")
+    ap.add_argument("--no-browser", action="store_true",
+                    default=os.environ.get("SWAUDIT_NO_BROWSER") == "1",
+                    help="do not open a web browser")
+    args = ap.parse_args()
+    loopback = args.host in ("127.0.0.1", "localhost", "::1")
+    AUTH["forced"] = args.require_login or not loopback
+    if AUTH["forced"] and not _load_users():
+        raise SystemExit(
+            "Sign-in is required here, but no user exists yet. Create one:\n"
+            "    python3 app.py adduser NAME")
     os.makedirs(ANALYSES_DIR, exist_ok=True)
     db().close()
     threading.Thread(target=backfill_metrics, daemon=True).start()
     srv = None
-    for port in PORTS:
+    for port in ([args.port] if args.port else PORTS):
         try:
-            srv = ThreadingHTTPServer((HOST, port), Handler)
+            srv = ThreadingHTTPServer((args.host, port), Handler)
             break
         except OSError:
             continue
     if srv is None:
-        raise SystemExit("No free port found in 8765-8789")
-    url = f"http://{HOST}:{srv.server_address[1]}"
+        raise SystemExit(f"Cannot listen on {args.host} port "
+                         f"{args.port or '8765-8789'}")
+    url = f"http://{args.host}:{srv.server_address[1]}"
     print(f"AuditHat.com — SonicWall audit app running at {url}"
-          "   (Ctrl+C to stop)")
-    threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+          f"{'   (sign-in required)' if auth_required() else ''}"
+          "   (Ctrl+C to stop)", flush=True)
+    print(f"MySonicWall API key store: {key_store_label()}", flush=True)
+    if not loopback:
+        print("WARNING: listening on a network address over plain HTTP — "
+              "put an HTTPS reverse proxy in front (see README).",
+              flush=True)
+    if loopback and not args.no_browser:
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

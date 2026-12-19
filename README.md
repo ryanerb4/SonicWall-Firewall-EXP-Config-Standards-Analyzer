@@ -74,9 +74,11 @@ Notes:
   external IdP such as Okta). Generate it in MySonicWall (Users Access
   Management / User List > Generate API Key); SonicWall may need to enable
   API access for the account first. A read-only user's key is enough to list
-  firewalls and download backups; if it may not start a backup, the newest
-  existing backup is used and noted. On macOS the key can be remembered in
-  the Keychain (never in a file); elsewhere it is entered per session.
+  firewalls and download backups. On macOS the key is remembered in the
+  Keychain; on a server, in a file only the app's user can read
+  (`data/secrets/msw_api_key`, mode 0600), or set it as `MSW_API_KEY` in the
+  service's environment. MySonicWall keys can be tied to the IP address they
+  are used from, so run the app from a static IP.
   Username + password + 2FA is available as a fallback and is never saved.
 - Firewalls are tracked by serial number. If a firewall moves to another
   NSM tenant, the next run finds it there and updates the company.
@@ -88,6 +90,46 @@ Notes:
   passwords, codes and tokens removed, for troubleshooting.
 - `NSM_BASE_URL` overrides the NSM address (for example
   `https://nsm-eucentral.sonicwall.com`).
+
+## Running on a server
+
+The app is a single Python process (standard library only; Python 3.10 or newer recommended). On
+a server it listens on localhost behind an HTTPS reverse proxy and requires
+sign-in.
+
+1. Copy the project to `/opt/sonicwall-audit`, create a service user and give
+   it the data folder:
+
+   ```sh
+   sudo useradd --system --home /opt/sonicwall-audit swaudit
+   sudo mkdir -p /opt/sonicwall-audit/data
+   sudo chown -R swaudit:swaudit /opt/sonicwall-audit/data
+   ```
+2. Create a web user (password: 14+ characters, 3 of 4 character types):
+
+   ```sh
+   cd /opt/sonicwall-audit && sudo -u swaudit python3 app.py adduser NAME
+   ```
+   Also `passwd NAME`, `deluser NAME` and `users`.
+3. Install the service and the HTTPS proxy:
+   `deploy/sonicwall-audit.service` (systemd) and `deploy/Caddyfile` (Caddy,
+   automatic certificate). Edit the host name, then
+   `sudo systemctl enable --now sonicwall-audit`.
+4. Open `https://<your host>`, sign in, and paste the MySonicWall API key
+   once (or set `MSW_API_KEY` in `/etc/sonicwall-audit.env`).
+
+Security notes:
+- With `--require-login` (or any non-localhost `--host`), every page and API
+  call needs a signed-in user; the app refuses to start until a user exists.
+- Ten wrong passwords in 15 minutes (per user name and per address) lock
+  sign-in for 60 minutes. Sessions end after 12 hours idle.
+- Session cookies are HttpOnly and SameSite=Strict, and Secure behind HTTPS.
+  Every POST must come from the app's own pages.
+- Runs are kept in memory: restarting the service stops a run in progress.
+
+Options: `--host`, `--port`, `--require-login`, `--no-browser` (or the
+environment variables `SWAUDIT_HOST`, `SWAUDIT_PORT`,
+`SWAUDIT_REQUIRE_LOGIN=1`, `SWAUDIT_NO_BROWSER=1`).
 
 ## Native launcher (Windows / macOS)
 A small Go executable has the Python app built into it, so users can double-click it
