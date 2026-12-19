@@ -302,6 +302,7 @@ def hq():
                     ("oldadmin", "SonicWALL Administrators")],
         ldap=("dc01.corp.examplebank.local", "DC=corp,DC=examplebank,DC=local"),
         radius=(2, "10.10.20.15"), admin_totp=1,
+        pwd=(14, 2, 1, 1, 1, 1, 60),
         sslvpn=("10.10.20.10", "10.10.250.10", "10.10.250.60", 4433),
         lic={}, cats=HQ_BLOCKED_CATS, countries=HQ_BLOCKED_COUNTRIES,
         geo=dict(enf=1, block_all=0, unknown="on", botnet=1, policy=0),
@@ -399,6 +400,7 @@ def downtown():
                     ("vendor-temp", "SSLVPN Services")],
         ldap=("dc01.corp.examplebank.local", "DC=corp,DC=examplebank,DC=local"),
         radius=(0, ""), admin_totp=0,
+        pwd=(8, 0, 0, 0, 0, 0, 0),
         sslvpn=("10.10.20.10", "10.20.250.10", "10.20.250.30", 4433),
         lic={"CFSP": ("expired", "2026-06-30")},
         cats=minus(HQ_BLOCKED_CATS, "Gambling", "Games",
@@ -477,6 +479,7 @@ def westside():
         otp={}, users=[("itadmin", 8, "Shared IT admin login", 0, "")],
         membership=[("itadmin", "SonicWALL Administrators")],
         ldap=None, radius=(1, "10.10.20.16"), admin_totp=0,
+        pwd=(12, 1, 0, 0, 0, 0, 30),
         sslvpn=("0.0.0.0", "0.0.0.0", "0.0.0.0", 4433),
         lic={"SBX": ("not licensed", ""), "UTMAS": ("expired", "2026-04-01")},
         cats=minus(HQ_BLOCKED_CATS, "Hacking/Proxy Avoidance Systems",
@@ -512,6 +515,20 @@ def build_flat(fw):
         "SslvpnsPPPEndIp": fw["sslvpn"][2],
         "sslvpnSvcPort": str(fw["sslvpn"][3]),
         "userRadiusSelect": str(fw["radius"][0]),
+    })
+    # local-account password constraints + login lockout (lock = lockout
+    # minutes, 0 = lockout off)
+    pl, pc, pu, plo, pd, ps, lock = fw["pwd"]
+    f.update({
+        "minPasswordLength": str(pl), "passwordComplexity": str(pc),
+        "pwdUpperCaseNum": str(pu), "pwdLowerCaseNum": str(plo),
+        "pwdDigitalNum": str(pd), "pwdSymbolicNum": str(ps),
+        "passwordUpdtPeriod": "0", "passwordUniqueNum": "4" if lock else "0",
+        "loginFailLockoutEnable": "on" if lock else "off",
+        "loginFailMaxRate": "5", "loginFailDuration": "5",
+        "loginFailLockoutTime": str(lock or 5),
+        "loginFailAcctLockoutEnable": "on" if lock else "off",
+        "loginAttemptCLI": "5",
     })
     if fw["radius"][1]:
         f["radiusSrvrHost_0"] = fw["radius"][1]

@@ -23,13 +23,19 @@ import html
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
+import subprocess
+import sys
+import tempfile
 import threading
+import time
 import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import nsm_client
 import sonicwall_compare as engine
 
 HOST = "127.0.0.1"
@@ -67,6 +73,23 @@ def db():
         num_firewalls INTEGER,
         firewalls TEXT,
         errors TEXT)""")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(analyses)")}
+    if "company_id" not in cols:
+        conn.execute("ALTER TABLE analyses ADD COLUMN company_id INTEGER")
+    if "metrics" not in cols:
+        conn.execute("ALTER TABLE analyses ADD COLUMN metrics TEXT")
+    conn.execute("""CREATE TABLE IF NOT EXISTS companies(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        nsm_url TEXT,
+        nsm_user TEXT,
+        firewalls TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT,
+        last_run_at TEXT,
+        last_status TEXT)""")
+    ccols = {r[1] for r in conn.execute("PRAGMA table_info(companies)")}
+    if "nsm_group" not in ccols:
+        conn.execute("ALTER TABLE companies ADD COLUMN nsm_group TEXT")
     return conn
 
 
@@ -122,6 +145,70 @@ header{background:#0b2540;color:#fff;padding:18px 28px;display:flex;
 header h1{margin:0;font-size:19px}
 header a{color:#9fc3ec;text-decoration:none;font-size:13px}
 header .sub{opacity:.75;font-size:13px}
+div.topnav{display:flex;gap:4px;align-items:baseline;margin-left:10px}
+div.topnav a{color:#c9dbef;font-size:14px;padding:4px 10px;border-radius:6px}
+div.topnav a:hover{background:rgba(255,255,255,.08);color:#fff}
+div.topnav a.on{background:rgba(255,255,255,.14);color:#fff}
+div.topnav a.adhoc{font-size:11.5px;padding:2px 8px;margin-left:8px;
+  border:1px solid rgba(201,219,239,.45);color:#9fc3ec}
+main.wide{max-width:1180px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));
+  gap:12px;margin-bottom:16px}
+.tile{background:#fff;border-radius:8px;padding:14px 16px;
+  box-shadow:0 1px 2px rgba(0,0,0,.06)}
+.tile .tl{font-size:12.5px;color:#666;font-weight:600}
+.tile .tv{font-size:30px;font-weight:700;margin:4px 0 2px;color:#191919}
+.tile .tv small{font-size:14px;color:#666;font-weight:400}
+.tile .ts{font-size:12px;color:#666}
+.chartwrap{position:relative}
+svg.chart{width:100%;height:auto;display:block}
+svg.chart .grid{stroke:#e6e9ee;stroke-width:1}
+svg.chart .ax{fill:#666;font-size:11px}
+svg.chart .ln{fill:none;stroke:#257de0;stroke-width:2;
+  stroke-linejoin:round;stroke-linecap:round}
+svg.chart .dot{fill:#257de0;stroke:#fff;stroke-width:2}
+svg.chart .dl{fill:#191919;font-size:12px;font-weight:700}
+svg.chart .xh{stroke:#9aa3ad;stroke-width:1;stroke-dasharray:3 3}
+svg.chart .hit{fill:transparent;cursor:crosshair}
+.tip{position:absolute;background:#fff;border:1px solid #d5dbe2;
+  border-radius:6px;padding:7px 10px;font-size:12px;line-height:1.5;
+  box-shadow:0 2px 8px rgba(0,0,0,.12);pointer-events:none;white-space:nowrap}
+details.tview{margin-top:8px;font-size:13px}
+details.tview summary{cursor:pointer;color:#666}
+.sv{display:inline-block;width:9px;height:9px;border-radius:50%;
+  margin-right:6px}
+.modal{position:fixed;inset:0;background:rgba(11,37,64,.45);z-index:50;
+  display:flex;align-items:center;justify-content:center;padding:20px}
+.mbox{background:#fff;border-radius:10px;max-width:560px;width:100%;
+  padding:22px 24px;box-shadow:0 10px 40px rgba(0,0,0,.25);
+  max-height:90vh;overflow:auto}
+.mbox h3{margin:0 0 10px;font-size:17px}
+.mbox p{font-size:14px;line-height:1.5}
+.mbox label{display:block;font-size:13px;font-weight:600}
+.mbox label.chk{font-weight:400;background:#fff8e6;border:1px solid #f5d48a;
+  border-radius:6px;padding:9px 11px;line-height:1.45}
+.mbox #frconf{width:100%;padding:9px 11px;border:1px solid #cdd5dd;
+  border-radius:6px;font-size:15px;font-family:ui-monospace,Menlo,monospace;
+  margin-top:6px;letter-spacing:.5px}
+.btn.danger{background:#c0392b}
+.btn.danger:disabled,.btn:disabled{opacity:.45;cursor:not-allowed}
+.pbar{height:8px;background:#eef1f4;border-radius:4px;overflow:hidden}
+.pbar i{display:block;height:100%;width:0;background:#257de0;
+  transition:width .4s}
+.lp{min-width:130px}.lp .pbar{height:6px;margin:2px 0 3px}
+.lp small{color:#444;white-space:nowrap}
+.banner{background:#fdecea;border:1px solid #f3b8b2;border-radius:8px;
+  padding:10px 14px;margin:0 0 14px;font-size:14px}
+.lp .run{color:#1b64be;font-size:12px}
+tr.live td{background:#eef5fd !important}
+.frlist{max-height:300px;overflow:auto;font-size:13px;border:1px solid #e6e9ee;
+  border-radius:6px;padding:6px 10px}
+.frlist .fr{padding:3px 0}
+.frlist .fr.done span{color:#0a7f3f}.frlist .fr.failed span{color:#c0392b}
+.frlist .fr.waiting{color:#888}
+.sbar{display:inline-block;width:60px;height:6px;background:#eef1f4;
+  border-radius:3px;margin-right:8px;vertical-align:middle;overflow:hidden}
+.sbar i{display:block;height:100%;background:#257de0;border-radius:3px}
 main{max-width:1000px;margin:0 auto;padding:26px 28px 60px}
 table{border-collapse:collapse;width:100%;background:#fff;font-size:13px;
       box-shadow:0 1px 2px rgba(0,0,0,.06)}
@@ -131,7 +218,7 @@ tr:nth-child(even) td{background:#fafbfc}
 a{color:#0b5cad}
 .btn{display:inline-block;background:#0b2540;color:#fff;border:0;
      padding:10px 18px;border-radius:6px;cursor:pointer;font-size:14px;
-     text-decoration:none}
+     text-decoration:none;white-space:nowrap}
 .btn:hover{background:#123a63}
 .btn[disabled]{opacity:.5;cursor:default}
 .bar{display:flex;gap:12px;margin-bottom:18px;align-items:center}
@@ -202,6 +289,32 @@ iframe{flex:1;border:0;background:#f6f7f9}
 .homecard .tags{margin-top:10px}
 .homecard .tags span{display:inline-block;background:#1f4d7a;border-radius:20px;
                      padding:3px 11px;font-size:12px;margin:3px 4px 0 0}
+.modes{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-bottom:22px}
+.modecard{display:block;background:#fff;border:1px solid #dfe5ec;
+          border-radius:12px;padding:22px 24px;text-decoration:none;
+          color:#1c2530;box-shadow:0 1px 3px rgba(0,0,0,.06);
+          transition:border-color .12s,box-shadow .12s}
+.modecard:hover{border-color:#0b5cad;box-shadow:0 3px 10px rgba(11,92,173,.15)}
+.modecard .ic{font-size:28px;margin-bottom:8px}
+.modecard b{display:block;font-size:18px;color:#0b2540;margin-bottom:6px}
+.modecard small{display:block;color:#5a6b7c;font-size:13.5px;line-height:1.5}
+.modecard .cnt{display:inline-block;margin-top:12px;background:#eef1f4;
+               border-radius:20px;padding:3px 12px;font-size:12px;
+               font-weight:600;color:#123a63}
+.panel{background:#fff;border:1px solid #e2e6ea;border-radius:10px;
+       padding:18px 20px;margin-bottom:18px}
+.panel h3{margin:0 0 12px;font-size:15px;color:#0b2540}
+.grid3{display:grid;grid-template-columns:1fr 1fr 150px;gap:10px}
+.grid3 input{width:100%;padding:9px 11px;border:1px solid #cdd5dd;
+             border-radius:6px;font-size:14px;box-sizing:border-box}
+.btn.sec{background:#fff;color:#0b2540;border:1px solid #9db2c6}
+.btn.sec:hover{background:#eef5fc}
+#runlog{background:#0e1c2b;color:#cfe0f2;font:12px/1.55 SFMono-Regular,Menlo,
+        Consolas,monospace;padding:12px 14px;border-radius:8px;
+        max-height:260px;overflow:auto;white-space:pre-wrap;display:none}
+.fwpick td:first-child{width:1%}
+.err{color:#c0392b}.ok{color:#0a7f3f}
+.btn.small{padding:5px 11px;font-size:12px;margin:0 4px 4px 0}
 .stdcat{background:#fff;border:1px solid #e2e6ea;border-radius:10px;
         margin:18px 0;overflow:hidden;box-shadow:0 1px 2px rgba(0,0,0,.05)}
 .stdcat h2{margin:0;padding:14px 20px;background:#0b2540;color:#fff;
@@ -224,9 +337,17 @@ def page(title, body, header_extra=""):
     spacer = "" if "flex:1" in header_extra else "<span style='flex:1'></span>"
     gear = ("<a href='/settings' title='Settings' "
             "style='font-size:17px'>&#9881;</a>")
+    nav = ("<div class='topnav'><a href='/' data-p='/'>Dashboard</a>"
+           "<a href='/companies' data-p='/compan'>Companies</a>"
+           "<a href='/standards' data-p='/standards'>Standards</a>"
+           "<a href='/adhoc' class='adhoc' data-p='/adhoc' "
+           "title='Upload EXP files by hand'>&#8679; Ad-hoc</a></div>"
+           "<script>(function(){var p=location.pathname;"
+           "document.querySelectorAll('div.topnav a').forEach(function(a){"
+           "var k=a.dataset.p;if(k==='/'?p==='/':p.indexOf(k)===0)"
+           "a.classList.add('on');});})();</script>")
     return (f"<!doctype html><meta charset='utf-8'><title>{esc(title)}</title>"
-            f"{APP_CSS}<header>{logo}<h1>{esc(b['name'])}</h1>"
-            f"<span class='sub'>SonicWall EXP Audit</span>"
+            f"{APP_CSS}<header>{logo}<h1>{esc(b['name'])}</h1>{nav}"
             f"{header_extra}{spacer}{gear}</header>{body}")
 
 
@@ -442,10 +563,421 @@ function renA(id){
 """
 
 
+def _month_key(ts):
+    return (ts or "")[:7]                       # 'YYYY-MM'
+
+
+def _month_label(key):
+    try:
+        return datetime.strptime(key, "%Y-%m").strftime("%b %Y")
+    except ValueError:
+        return key
+
+
+def dashboard_data():
+    """Everything the dashboard shows, from each company's analyses."""
+    conn = db()
+    comps = conn.execute("SELECT id,name,nsm_group,firewalls,last_run_at "
+                         "FROM companies").fetchall()
+    runs = conn.execute(
+        "SELECT id,company_id,processed_at,metrics FROM analyses "
+        "WHERE company_id IS NOT NULL AND metrics IS NOT NULL "
+        "AND processed_at IS NOT NULL ORDER BY processed_at").fetchall()
+    pending = conn.execute(
+        "SELECT COUNT(*) FROM analyses WHERE metrics IS NULL "
+        "AND processed_at IS NOT NULL AND company_id IS NOT NULL"
+    ).fetchone()[0]
+    conn.close()
+    by_comp = {}
+    for aid, cid, ts, m in runs:
+        try:
+            by_comp.setdefault(cid, []).append((ts, aid, json.loads(m)))
+        except ValueError:
+            pass
+    serials, rows = set(), []
+    for cid, name, grp, fws, last in comps:
+        try:
+            fl = json.loads(fws or "[]")
+        except ValueError:
+            fl = []
+        serials |= {f.get("serial") for f in fl if f.get("serial")}
+        hist = by_comp.get(cid) or []
+        latest = hist[-1] if hist else None
+        rows.append({"id": cid, "name": name, "group": grp or "",
+                     "n_fw": len(fl), "last": last,
+                     "aid": latest[1] if latest else None,
+                     "m": latest[2] if latest else None})
+    # attention order: criticals, then highs, then mediums, then low score
+    rows.sort(key=lambda r: (r["m"] is None,
+                             -(r["m"] or {}).get("critical", 0),
+                             -(r["m"] or {}).get("high", 0),
+                             -(r["m"] or {}).get("medium", 0),
+                             (r["m"] or {}).get("score") or 0,
+                             r["name"].lower()))
+    cur = [r["m"] for r in rows if r["m"]]
+    tot = {k: sum(m.get(k, 0) for m in cur)
+           for k in ("critical", "high", "medium")}
+    # monthly trend: per company, its latest snapshot up to each month's end
+    months = sorted({_month_key(ts) for _, _, ts, _ in runs})
+    series = []
+    if months:
+        first = datetime.strptime(months[0], "%Y-%m")
+        now = datetime.now()
+        y, mth = first.year, first.month
+        keys = []
+        while (y, mth) <= (now.year, now.month):
+            keys.append(f"{y:04d}-{mth:02d}")
+            y, mth = (y + 1, 1) if mth == 12 else (y, mth + 1)
+        for k in keys[-24:]:
+            fws_scores, sev = [], {"critical": 0, "high": 0, "medium": 0}
+            ncomp = 0
+            for cid, hist in by_comp.items():
+                snap = [h for h in hist if _month_key(h[0]) <= k]
+                if not snap:
+                    continue
+                m = snap[-1][2]
+                ncomp += 1
+                fws_scores += [f["score"] for f in m.get("firewalls", [])]
+                for s_ in sev:
+                    sev[s_] += m.get(s_, 0)
+            if fws_scores:
+                series.append({"month": k, "label": _month_label(k),
+                               "score": round(sum(fws_scores)
+                                              / len(fws_scores), 1),
+                               "firewalls": len(fws_scores),
+                               "companies": ncomp, **sev})
+    analysed = sum(len(m.get("firewalls", [])) for m in cur)
+    return {"rows": rows, "tot": tot, "series": series, "serials": serials,
+            "analysed": analysed, "pending": pending,
+            "n_comp": len(comps), "n_with": len(cur)}
+
+
+def _score_chart(series):
+    """Inline SVG line chart of the monthly overall score (0-100) with a
+    hover crosshair + tooltip and a table view."""
+    W, H, L, R, T, B = 900, 260, 44, 56, 14, 30
+    pw, ph = W - L - R, H - T - B
+    n = len(series)
+
+    def x(i):
+        return L + (pw / 2 if n == 1 else pw * i / (n - 1))
+
+    def y(v):
+        return T + ph * (1 - v / 100.0)
+    g = []
+    for v in (0, 25, 50, 75, 100):
+        g.append(f"<line x1='{L}' x2='{W - R}' y1='{y(v):.1f}' "
+                 f"y2='{y(v):.1f}' class='grid'/>"
+                 f"<text x='{L - 8}' y='{y(v) + 4:.1f}' class='ax' "
+                 f"text-anchor='end'>{v}</text>")
+    step = max(1, -(-n // 8))                  # at most ~8 month labels
+    for i, p in enumerate(series):
+        if i % step == 0 or i == n - 1:
+            g.append(f"<text x='{x(i):.1f}' y='{H - 8}' class='ax' "
+                     f"text-anchor='middle'>{esc(p['label'])}</text>")
+    pts = " ".join(f"{x(i):.1f},{y(p['score']):.1f}"
+                   for i, p in enumerate(series))
+    if n > 1:
+        g.append(f"<polyline points='{pts}' class='ln'/>")
+    for i, p in enumerate(series):
+        g.append(f"<circle cx='{x(i):.1f}' cy='{y(p['score']):.1f}' r='4' "
+                 "class='dot'/>")
+    lp = series[-1]
+    g.append(f"<text x='{x(n - 1) + 9:.1f}' y='{y(lp['score']) + 4:.1f}' "
+             f"class='dl'>{lp['score']:g}</text>")
+    g.append(f"<line id='xh' x1='0' x2='0' y1='{T}' y2='{T + ph}' "
+             "class='xh' style='display:none'/>")
+    hit_w = pw if n == 1 else pw / (n - 1)
+    for i in range(n):
+        g.append(f"<rect class='hit' data-i='{i}' x='{x(i) - hit_w / 2:.1f}' "
+                 f"y='{T}' width='{hit_w:.1f}' height='{ph}'/>")
+    rows = "".join(
+        f"<tr><td>{esc(p['label'])}</td><td><b>{p['score']:g}</b></td>"
+        f"<td>{p['critical']}</td><td>{p['high']}</td><td>{p['medium']}</td>"
+        f"<td>{p['firewalls']}</td><td>{p['companies']}</td></tr>"
+        for p in series)
+    pos = [{"x": round(x(i), 1), "y": round(y(p["score"]), 1)}
+           for i, p in enumerate(series)]
+    return f"""
+<div class='chartwrap'>
+<svg viewBox='0 0 {W} {H}' class='chart' role='img'
+  aria-label='Overall security score by month'>{''.join(g)}</svg>
+<div id='tip' class='tip' style='display:none'></div>
+</div>
+<details class='tview'><summary>Table view</summary>
+<table><tr><th>Month</th><th>Score</th><th>Critical</th><th>High</th>
+<th>Medium</th><th>Firewalls</th><th>Companies</th></tr>{rows}</table>
+</details>
+<script>
+(function(){{
+var S={json.dumps(series)},P={json.dumps(pos)},W={W};
+var svg=document.querySelector('svg.chart'),tip=document.getElementById('tip'),
+    xh=document.getElementById('xh');
+function hide(){{tip.style.display='none';xh.style.display='none';}}
+svg.querySelectorAll('rect.hit').forEach(function(r){{
+  r.addEventListener('mouseenter',function(){{
+    var i=+r.dataset.i,p=S[i],q=P[i];
+    xh.setAttribute('x1',q.x);xh.setAttribute('x2',q.x);xh.style.display='';
+    tip.innerHTML='<b>'+p.label+'</b><br>Score <b>'+p.score+'</b> / 100'+
+      '<br>'+p.critical+' critical · '+p.high+' high · '+p.medium+' medium'+
+      '<br><span class="muted">'+p.firewalls+' firewall(s), '+p.companies+
+      ' compan'+(p.companies==1?'y':'ies')+'</span>';
+    var sc=svg.getBoundingClientRect().width/W;
+    tip.style.display='block';
+    var left=q.x*sc+12;
+    if(left+tip.offsetWidth>svg.getBoundingClientRect().width)
+      left=q.x*sc-tip.offsetWidth-12;
+    tip.style.left=left+'px';tip.style.top=Math.max(0,q.y*sc-20)+'px';}});
+}});
+svg.addEventListener('mouseleave',hide);
+}})();
+</script>"""
+
+
+SEV_UI = (("critical", "Critical", "#dc3c3d", "&#9940;"),
+          ("high", "High", "#f18a59", "&#9888;"),
+          ("medium", "Medium", "#fbb315", "&#9679;"))
+
+
 def home_page():
+    """Dashboard: fleet totals, open issues by severity, the monthly score
+    trend and the NSM groups / companies in order of what to fix first."""
+    d = dashboard_data()
+    tiles = [f"""<div class='tile'><div class='tl'>Firewalls</div>
+  <div class='tv'>{len(d['serials'])}</div>
+  <div class='ts'>{d['analysed']} in latest runs · {d['n_comp']}
+  compan{'y' if d['n_comp'] == 1 else 'ies'}</div></div>"""]
+    for k, lbl, col, ic in SEV_UI:
+        tiles.append(f"""<div class='tile' style='border-left:4px solid {col}'>
+  <div class='tl'><span style='color:{col}'>{ic}</span> {lbl} issues</div>
+  <div class='tv'>{d['tot'][k]}</div>
+  <div class='ts'>outstanding, latest runs</div></div>""")
+    ser = d["series"]
+    if ser:
+        cur = ser[-1]["score"]
+        delta = (f"{cur - ser[-2]['score']:+.1f} vs "
+                 f"{ser[-2]['label']}" if len(ser) > 1 else "first month")
+        tiles.append(f"""<div class='tile'><div class='tl'>Security score</div>
+  <div class='tv'>{cur:g}<small>/100</small></div>
+  <div class='ts'>{delta}</div></div>""")
+        chart = _score_chart(ser)
+    else:
+        chart = ("<p class='muted' style='margin:8px 0'>No company runs yet. "
+                 "The trend fills in month by month as companies are run.</p>")
+    trs = []
+    rank = 0
+    for r in d["rows"]:
+        m = r["m"]
+        name = (f"<a href='/company/{r['id']}'><b>{esc(r['name'])}</b></a>"
+                + (f"<br><small class='muted'>NSM group {esc(r['group'])}"
+                   "</small>" if r["group"] and r["group"].strip().lower()
+                   != r["name"].strip().lower() else ""))
+        if not m:
+            trs.append(f"<tr><td class='muted'>—</td><td>{name}</td>"
+                       f"<td>{r['n_fw']}</td><td colspan='4' class='muted'>"
+                       f"not run yet</td><td id='lat{r['id']}'><a href="
+                       f"'/company/{r['id']}'>run</a></td></tr>")
+            continue
+        rank += 1
+        cells = "".join(
+            (f"<td><span class='sv' style='background:{col}'></span>"
+             f"<b>{m.get(k, 0)}</b></td>") if m.get(k, 0) else
+            "<td class='muted'>0</td>" for k, _, col, _ in SEV_UI)
+        sc = m.get("score")
+        trs.append(
+            f"<tr><td class='muted'>{rank}</td><td>{name}</td>"
+            f"<td>{len(m.get('firewalls', []))}</td>{cells}"
+            f"<td><div class='sbar'><i style='width:{sc or 0}%'></i></div>"
+            f"<b>{sc:g}</b></td>"
+            f"<td id='lat{r['id']}'><a href='/analysis/{r['aid']}'>report</a>"
+            f"<br><small class='muted'>{esc(r['last'] or '')}</small></td>"
+            "</tr>")
+    if not trs:
+        trs.append("<tr><td colspan='8' class='muted'>No companies yet — "
+                   "go to <a href='/companies'>Companies</a> and click "
+                   "<b>Create companies from NSM groups</b>.</td></tr>")
+    note = (f"<p class='muted' style='font-size:12px'>Calculating scores for "
+            f"{d['pending']} earlier analys"
+            f"{'is' if d['pending'] == 1 else 'es'}… reload in a moment.</p>"
+            if d["pending"] else "")
+    scope = _full_run_scope()
+    running = FULL_RUN["job"] if (
+        FULL_RUN["job"] and JOBS.get(FULL_RUN["job"], {}).get("status")
+        == "running") else None
+    body = f"""
+<main class='wide'>
+<div class='bar' style='margin:0 0 12px'>
+  <h2 style='margin:0;font-size:16px;flex:1'>Dashboard</h2>
+  <button class='btn' id='btnfull'>&#10227; Full run — all companies</button>
+</div>
+<div id='frm' class='modal' style='display:none' role='dialog'
+     aria-modal='true' aria-labelledby='frmt'>
+ <div class='mbox'>
+  <h3 id='frmt'>Full run — every company</h3>
+  <div id='frform'>
+   <p>This runs the analysis for <b>{scope['companies']} companies</b>
+   ({scope['firewalls']} firewalls), <b>one company at a time</b>: each
+   downloads its firewalls' newest NSM backups and gets a new analysis.
+   Progress shows live in the <b>Latest</b> column. It adds a data point
+   for every company on the monthly trend.</p>
+   <label style='margin-top:14px'>To confirm, type
+   <code>{FULL_RUN_PHRASE}</code></label>
+   <input id='frconf' autocomplete='off' spellcheck='false'
+          placeholder='{FULL_RUN_PHRASE}'>
+   <div id='frkey' style='display:none;margin-top:12px'>
+    <label>New MySonicWall API key</label>
+    <input type='password' id='frkeyin' autocomplete='off'
+      placeholder='Paste the key (saved in this Mac’s Keychain)'
+      style='width:100%;padding:9px 11px;border:1px solid #cdd5dd;
+      border-radius:6px;font-size:14px;margin-top:6px'>
+   </div>
+   <p id='frerr' class='err' style='margin:8px 0 0'></p>
+   <div class='bar' style='margin:14px 0 0;justify-content:flex-end'>
+    <button class='btn sec' id='frcancel'>Cancel</button>
+    <button class='btn danger' id='frgo' disabled>Start full run</button>
+   </div>
+  </div>
+  <div id='frprog' style='display:none'>
+   <div class='pbar'><i id='frbar'></i></div>
+   <p id='frsum' class='muted' style='margin:6px 0 10px'></p>
+   <div id='frlist' class='frlist'></div>
+   <div class='bar' style='margin:14px 0 0;justify-content:flex-end'>
+    <button class='btn sec' id='frhide'>Hide (keeps running)</button>
+    <button class='btn' id='frdone' style='display:none'
+            onclick='location.reload()'>Reload dashboard</button>
+   </div>
+  </div>
+ </div>
+</div>
+<div id='frban' class='banner err' style='display:none'></div>
+<div class='tiles'>{''.join(tiles)}</div>
+{note}
+<div class='panel'>
+  <h3>Overall security score by month</h3>
+  {chart}
+  <p class='muted' style='font-size:12px;margin:8px 0 0'>Score per firewall
+  = 100 × 50 ÷ (50 + penalty), penalty = 15 per critical + 8 per high +
+  3 per medium + 1 per low issue: 100 means no issues, and every fix raises
+  it. The overall score averages every firewall, using each company's latest
+  run in that month. Ad-hoc uploads are not included.</p>
+</div>
+<div class='panel'>
+  <h3>NSM groups — most critical first</h3>
+  <table><tr><th>#</th><th>Company / NSM group</th><th>Firewalls</th>
+  <th>Critical</th><th>High</th><th>Medium</th><th>Score</th><th>Latest</th>
+  </tr>{''.join(trs)}</table>
+</div>
+</main>
+<script>
+(function(){{
+var PHRASE={json.dumps(FULL_RUN_PHRASE)}, RUNNING={json.dumps(running)},
+    WATCHING=null;
+function $(i){{return document.getElementById(i);}}
+var m=$('frm'),lastFocus=null;
+function open(){{lastFocus=document.activeElement;m.style.display='flex';
+  if($('frform').style.display!=='none'){{$('frconf').value='';
+    $('frgo').disabled=true;$('frerr').textContent='';$('frconf').focus();}}}}
+function close(){{m.style.display='none';if(lastFocus)lastFocus.focus();}}
+$('btnfull').onclick=open;$('frcancel').onclick=close;$('frhide').onclick=close;
+m.addEventListener('click',function(e){{if(e.target===m)close();}});
+document.addEventListener('keydown',function(e){{
+  if(e.key==='Escape'&&m.style.display!=='none')close();}});
+$('frconf').oninput=function(){{
+  $('frgo').disabled=this.value.trim()!==PHRASE;}};
+$('frconf').onkeydown=function(e){{
+  if(e.key==='Enter'&&!$('frgo').disabled)$('frgo').click();}};
+$('frgo').onclick=async function(){{
+  $('frgo').disabled=true;$('frerr').textContent='';
+  var r=await fetch('/api/companies/full-run',{{method:'POST',
+    headers:{{'Content-Type':'application/json'}},
+    body:JSON.stringify({{confirm:$('frconf').value.trim(),
+      key:$('frkeyin').value.trim()}})}});
+  var j=await r.json();
+  if(j.error&&!j.job){{$('frerr').textContent=j.error;
+    if(j.need_key){{$('frkey').style.display='block';
+      $('frgo').textContent='Save key & start';$('frkeyin').focus();}}
+    $('frgo').disabled=$('frconf').value.trim()!==PHRASE;return;}}
+  $('frkeyin').value='';
+  if(!j.job){{$('frerr').textContent='The app did not start the run '+
+    '(HTTP '+r.status+'). Reload the page and try again.';
+    $('frgo').disabled=false;return;}}
+  watch(j.job);}};
+function esc(s){{return String(s==null?'':s).replace(/[&<>"']/g,function(c){{
+  return {{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c];}});}}
+function cell(c){{
+  var td=$('lat'+c.id);if(!td)return;
+  var h;
+  if(c.status==='waiting')h="<span class='muted'>&#9675; queued</span>";
+  else if(c.status==='running')h="<div class='lp'><b class='run'>&#9203; "+
+    "running</b> <small>"+esc(c.step||'starting')+"</small><div class='pbar'>"+
+    "<i style='width:"+(c.pct||5)+"%'></i></div></div>";
+  else if(c.status==='skipped')h="<span class='muted'>&#8212; not run "+
+    "(run stopped)</span>";
+  else if(c.status==='done')h="<span class='ok'>&#10003;</span> <a href="+
+    "'/analysis/"+c.analysis+"'>report</a><br><small class='muted'>"+
+    "just now</small>";
+  else h="<span class='err' title='"+esc(c.error||'')+"'>&#10007; failed"+
+    "</span><br><small class='muted'>"+esc((c.error||'').slice(0,50))+
+    "</small>";
+  if(td.dataset.h!==h){{td.innerHTML=h;td.dataset.h=h;}}
+  var tr=td.parentNode;
+  tr.classList.toggle('live',c.status==='running');}}
+var ICON={{waiting:'&#9675;',running:'&#9203;',done:'&#10003;',failed:'&#10007;'}};
+async function watch(id){{
+  WATCHING=id;
+  $('frform').style.display='none';$('frprog').style.display='block';
+  $('btnfull').textContent='\u23F3 Full run in progress… (show)';
+  var j;
+  try{{var r=await fetch('/api/job/'+id,{{cache:'no-store'}});j=await r.json();}}
+  catch(e){{j=null;}}
+  if(!j||j.error==='unknown job'){{
+    $('frsum').innerHTML="<span class='err'>Lost track of this run — the "+
+      "app was restarted, which stops a run. Start it again.</span>";
+    $('btnfull').textContent='\u27F3 Full run — all companies';
+    $('frdone').style.display='';$('frhide').textContent='Close';
+    WATCHING=null;return;}}
+  var pct=j.total?Math.round(100*j.done/j.total):0;
+  $('frbar').style.width=pct+'%';
+  $('frsum').textContent=(j.status==='running'?'Running — ':'')+
+    j.done+' of '+j.total+' companies'+(j.status==='running'?'':' — '+
+    (j.status==='done'?'finished':'stopped: '+(j.error||'')));
+  (j.companies||[]).forEach(cell);
+  $('frlist').innerHTML=(j.companies||[]).map(function(c){{
+    return "<div class='fr "+c.status+"'><span>"+ICON[c.status]+"</span> "+
+      esc(c.name)+(c.analysis?" <a href='/analysis/"+c.analysis+
+      "'>report</a>":"")+(c.error?" <small class='err'>"+esc(c.error)+
+      "</small>":"")+"</div>";}}).join('')||
+    "<pre style='margin:0'>"+esc(j.log.slice(-6).join(String.fromCharCode(10)))+"</pre>";
+  if(j.status==='running'){{setTimeout(function(){{watch(id);}},1000);return;}}
+  $('btnfull').textContent='\u27F3 Full run — all companies';
+  $('frdone').style.display='';$('frhide').textContent='Close';
+  WATCHING=null;
+  if(j.status!=='done'){{
+    $('frban').innerHTML='&#9888; <b>Full run stopped</b> after '+j.done+
+      ' of '+j.total+' companies: '+esc(j.error||'unknown error');
+    $('frban').style.display='block';}}
+  // refresh tiles, trend and ranking with the new results
+  if(j.status==='done'&&m.style.display==='none')
+    setTimeout(function(){{location.reload();}},2500);}}
+// pick up a run started in another tab/window
+async function lookForRun(){{
+  if(!WATCHING){{
+    try{{var r=await fetch('/api/full-run',{{cache:'no-store'}});
+      var j=await r.json();
+      if(j.job&&j.status==='running')watch(j.job);}}catch(e){{}}}}
+  setTimeout(lookForRun,4000);}}
+if(RUNNING){{watch(RUNNING);}}
+lookForRun();
+}})();
+</script>"""
+    return page(f"Dashboard — {brand()['name']}", body)
+
+
+def adhoc_page():
     conn = db()
     rows = conn.execute(
         "SELECT id,name,processed_at,num_firewalls,firewalls FROM analyses "
+        "WHERE company_id IS NULL "
         "ORDER BY processed_at DESC, id DESC").fetchall()
     conn.close()
     trs = []
@@ -467,17 +999,10 @@ def home_page():
     if not trs:
         trs.append("<tr><td colspan='5' class='muted'>No analyses yet — "
                    "click <b>New Analysis</b> to start.</td></tr>")
-    cats = "".join(f"<span>{lbl}</span>" for lbl, _ in STD_CATEGORIES)
     body = f"""
 <main>
-<a class='homecard' href='/standards'>
-  <b>&#128220; Firewall Standards / Rules</b>
-  <small>The full set of configuration standards every firewall is audited
-  against — categorized and mapped to PCI DSS, NIST 800-53, CIS &amp; FFIEC.</small>
-  <div class='tags'>{cats}</div>
-</a>
-
-<h2 style='margin:0 0 10px;font-size:16px'>Analyses</h2>
+<p style='margin:0 0 14px'><a href='/'>&larr; Dashboard</a></p>
+<h2 style='margin:0 0 10px;font-size:16px'>Ad-hoc analyses</h2>
 <div class='bar'>
   <input id='q' placeholder='Search analyses by name, firewall, date…'
          oninput='flt()'>
@@ -493,8 +1018,8 @@ def home_page():
 var ICO_CHECK={json.dumps(ICO_CHECK)}, ICO_X={json.dumps(ICO_X)};
 {HOME_JS}
 </script>"""
-    return page(f"{brand()['name']} — SonicWall EXP Audit", body,
-                "<span class='sub'>Analysis history</span>")
+    return page(f"Ad-hoc analyses — {brand()['name']}", body,
+                "<span class='sub'>Ad-hoc analysis history</span>")
 
 
 def wizard_page():
@@ -688,7 +1213,7 @@ def shell_page(rid):
         errors = []
     banner = ""
     if errors:
-        banner = ("<div class='banner'>&#9888; Skipped files: "
+        banner = ("<div class='banner'>&#9888; Notes: "
                   + esc("; ".join(errors)) + "</div>")
 
     fw_chips = "".join(f"<span class='fw'>{esc(f.strip())}</span>"
@@ -730,6 +1255,18 @@ document.querySelectorAll('a.step').forEach(function(x){{
 x.classList.remove('active');}});
 a.classList.add('active');
 document.getElementById('fr').src='/analysis/{rid}/report/'+a.dataset.t;}});
+}});
+// a fix-matrix / task link in a report: open that report at the ticket
+window.addEventListener('message',function(e){{
+var d=e.data||{{}},fr=document.getElementById('fr');
+if(e.source!==fr.contentWindow||d.type!=='sw-goto')return;
+if(!/^[a-z]+$/.test(d.report)||!/^fw\\d+-task\\d+$/.test(d.anchor))return;
+var step=document.querySelector("a.step[data-t='"+d.report+"']");
+if(!step)return;
+document.querySelectorAll('a.step').forEach(function(x){{
+x.classList.remove('active');}});
+step.classList.add('active');
+fr.src='/analysis/{rid}/report/'+d.report+'#'+d.anchor;
 }});
 document.getElementById('printr').addEventListener('click',function(){{
 var w=document.getElementById('fr').contentWindow;
@@ -921,6 +1458,17 @@ a.classList.add('active');
 document.querySelectorAll('iframe.rep').forEach(function(f){{
 f.classList.toggle('active',f.dataset.t===a.dataset.t);}});}});
 }});
+// a fix-matrix / task link in a report: show that report at the ticket
+window.addEventListener('message',function(e){{
+var d=e.data||{{}};if(d.type!=='sw-goto')return;
+if(!/^[a-z]+$/.test(d.report)||!/^fw\\d+-task\\d+$/.test(d.anchor))return;
+var step=document.querySelector("a.step[data-t='"+d.report+"']");
+var f=document.querySelector("iframe.rep[data-t='"+d.report+"']");
+if(!step||!f)return;
+step.click();
+setTimeout(function(){{try{{f.contentWindow.swGoto(d.anchor);}}
+catch(err){{}}}},50);
+}});
 document.getElementById('printr').addEventListener('click',function(){{
 var f=document.querySelector('iframe.rep.active');if(!f)return;
 var w=f.contentWindow;
@@ -945,12 +1493,86 @@ def api_analyze(body):
     files = data.get("files") or []
     if not files:
         return 400, {"error": "no files uploaded"}
+    try:
+        blobs = [(f.get("name") or f"file{i}.zip",
+                  base64.b64decode(f["data"])) for i, f in enumerate(files)]
+    except Exception:
+        return 400, {"error": "bad file data"}
+    return create_analysis(name, blobs)
 
+
+SEV_WEIGHTS = {"CRITICAL": 15, "HIGH": 8, "MEDIUM": 3, "LOW": 1}
+
+
+def compute_metrics(configs):
+    """Issue counts and a 0-100 security score per firewall, plus totals.
+    penalty = 15 per critical + 8 per high + 3 per medium + 1 per low;
+    score = 100 x 50 / (50 + penalty): 100 with no issues, every fix raises
+    it and it never bottoms out at 0. A company score is the firewall
+    average."""
+    fws = []
+    for c in configs:
+        findings = engine.analyze(c)[1]
+        n = {k: 0 for k in SEV_WEIGHTS}
+        for f in findings:
+            if f["sev"] in n:
+                n[f["sev"]] += 1
+        pen = sum(SEV_WEIGHTS[k] * v for k, v in n.items())
+        score = round(100 * 50 / (50 + pen), 1)
+        fws.append({"serial": c.get("serial", ""), "name": c["fw_name"],
+                    "critical": n["CRITICAL"], "high": n["HIGH"],
+                    "medium": n["MEDIUM"], "low": n["LOW"], "score": score})
+    tot = {k: sum(f[k] for f in fws)
+           for k in ("critical", "high", "medium", "low")}
+    tot["score"] = (round(sum(f["score"] for f in fws) / len(fws), 1)
+                    if fws else None)
+    tot["firewalls"] = fws
+    return tot
+
+
+def backfill_metrics():
+    """Compute metrics for analyses made before metrics were stored, from
+    their saved EXP files (runs once in the background at start-up)."""
+    conn = db()
+    todo = [r[0] for r in conn.execute(
+        "SELECT id FROM analyses WHERE metrics IS NULL "
+        "AND processed_at IS NOT NULL")]
+    conn.close()
+    for rid in todo:
+        indir = os.path.join(ANALYSES_DIR, str(rid), "input")
+        if not os.path.isdir(indir):
+            continue
+        tmp = tempfile.mkdtemp(prefix="metrics-")
+        try:
+            with _LOCK:
+                engine.setup_rules()
+                paths = [os.path.join(indir, f)
+                         for f in sorted(os.listdir(indir))]
+                configs, _ = engine.process_paths(
+                    paths, decoded_dir=tmp,
+                    db_path=os.path.join(tmp, "m.db"))
+                m = compute_metrics(configs)
+            conn = db()
+            conn.execute("UPDATE analyses SET metrics=? WHERE id=?",
+                         (json.dumps(m), rid))
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            print(f"metrics backfill for analysis {rid} failed: {e}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def create_analysis(name, blobs, company_id=None, notes=None):
+    """Store the EXP files [(filename, bytes)], parse them and build the
+    reports as a new analysis. notes = extra messages to show with it (e.g.
+    firewalls NSM could not back up). Returns (http code, {id} / {error})."""
     with _LOCK:
         conn = db()
         cur = conn.execute(
             "INSERT INTO analyses(name,processed_at,num_firewalls,firewalls,"
-            "errors) VALUES(?,?,?,?,?)", (name, None, 0, "", "[]"))
+            "errors,company_id) VALUES(?,?,?,?,?,?)",
+            (name, None, 0, "", "[]", company_id))
         rid = cur.lastrowid
         conn.commit()
         conn.close()
@@ -963,13 +1585,12 @@ def api_analyze(body):
             os.makedirs(d, exist_ok=True)
         try:
             paths = []
-            for i, f in enumerate(files):
+            for i, (fname, data) in enumerate(blobs):
                 fn = re.sub(r"[^A-Za-z0-9._-]", "_",
-                            os.path.basename(f.get("name") or "")) \
-                    or f"file{i}.zip"
+                            os.path.basename(fname or "")) or f"file{i}.zip"
                 p = os.path.join(indir, f"{i:02d}_{fn}")
                 with open(p, "wb") as fh:
-                    fh.write(base64.b64decode(f["data"]))
+                    fh.write(data)
                 paths.append(p)
 
             engine.setup_rules()
@@ -984,13 +1605,15 @@ def api_analyze(body):
                 with open(os.path.join(repdir, t + ".html"), "w") as fh:
                     fh.write(doc)
 
+            msgs = list(notes or []) + [f"{a}: {b}" for a, b in errors]
+            metrics = compute_metrics(configs)
             conn = db()
             conn.execute(
                 "UPDATE analyses SET processed_at=?,num_firewalls=?,"
-                "firewalls=?,errors=? WHERE id=?",
+                "firewalls=?,errors=?,metrics=? WHERE id=?",
                 (datetime.now().strftime("%Y-%m-%d %H:%M"), len(configs),
                  ", ".join(c["fw_name"] for c in configs),
-                 json.dumps([f"{a}: {b}" for a, b in errors]), rid))
+                 json.dumps(msgs), json.dumps(metrics), rid))
             conn.commit()
             conn.close()
             return 200, {"id": rid}
@@ -1054,12 +1677,21 @@ def api_rerun(rid):
                 with open(os.path.join(repdir, t + ".html"), "w") as fh:
                     fh.write(doc)
             conn = db()
+            prev = conn.execute("SELECT errors FROM analyses WHERE id=?",
+                                (rid,)).fetchone()
+            try:        # notes from the NSM download are not re-creatable
+                kept = [n for n in json.loads((prev or ["[]"])[0] or "[]")
+                        if str(n).startswith("NSM: ")]
+            except ValueError:
+                kept = []
+            # processed_at stays: it dates the config snapshot (used by
+            # the dashboard's monthly trend)
             conn.execute(
-                "UPDATE analyses SET processed_at=?,num_firewalls=?,"
-                "firewalls=?,errors=? WHERE id=?",
-                (datetime.now().strftime("%Y-%m-%d %H:%M"), len(configs),
-                 ", ".join(c["fw_name"] for c in configs),
-                 json.dumps([f"{a}: {b}" for a, b in errors]), rid))
+                "UPDATE analyses SET num_firewalls=?,firewalls=?,errors=?,"
+                "metrics=? WHERE id=?",
+                (len(configs), ", ".join(c["fw_name"] for c in configs),
+                 json.dumps(kept + [f"{a}: {b}" for a, b in errors]),
+                 json.dumps(compute_metrics(configs)), rid))
             conn.commit()
             conn.close()
             return 200, {"ok": True}
@@ -1097,6 +1729,1027 @@ def api_delete(rid):
 # ---------------------------------------------------------------------------
 # HTTP server
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Companies (automatic analysis through SonicWall NSM)
+# ---------------------------------------------------------------------------
+# NSM sign-ins live only in memory: a browser gets an opaque session id after
+# "Connect", reused for the run so the 2FA code is not needed twice. Nothing
+# about the password is written to disk.
+SESSIONS = {}            # sid -> {"kind", "acct"|"client", "label", "t"}
+SESSION_TTL = 7 * 3600
+JOBS = {}                # job id -> {"log", "status", "analysis", "error"}
+COMPANIES_DIR = os.path.join("data", "companies")
+
+# The MySonicWall API key is kept in the macOS Keychain (never in a file or
+# the database). Other platforms: the key is entered per session.
+KC_SERVICE = "AuditHat SonicWall NSM API key"
+KC_ACCOUNT = "mysonicwall"
+
+
+def kc_available():
+    return sys.platform == "darwin" and shutil.which("security") is not None
+
+
+def kc_get():
+    if not kc_available():
+        return None
+    r = subprocess.run(["security", "find-generic-password", "-s",
+                        KC_SERVICE, "-a", KC_ACCOUNT, "-w"],
+                       capture_output=True, text=True)
+    return r.stdout.strip() or None if r.returncode == 0 else None
+
+
+def kc_set(key):
+    if not kc_available():
+        return False
+    r = subprocess.run(["security", "add-generic-password", "-U", "-s",
+                        KC_SERVICE, "-a", KC_ACCOUNT, "-w", key],
+                       capture_output=True, text=True)
+    return r.returncode == 0
+
+
+def kc_delete():
+    if kc_available():
+        subprocess.run(["security", "delete-generic-password", "-s",
+                        KC_SERVICE, "-a", KC_ACCOUNT], capture_output=True)
+
+
+def _session(sid):
+    s = SESSIONS.get(sid or "")
+    if s and time.time() - s["t"] < SESSION_TTL:
+        return s
+    SESSIONS.pop(sid or "", None)
+    return None
+
+
+def _new_session(**kw):
+    sid = secrets.token_urlsafe(24)
+    SESSIONS[sid] = dict(kw, t=time.time())
+    return sid
+
+
+def _sign_in(data, log):
+    """Build an NSM sign-in from a request: an API key (typed, or the one
+    saved in the Keychain) or username + password + 2FA. Returns a session
+    dict (not yet stored)."""
+    mode = data.get("mode") or "key"
+    if mode == "key":
+        key = (data.get("key") or "").strip() or kc_get()
+        if not key:
+            raise nsm_client.NSMError("Enter your MySonicWall API key.")
+        acct = nsm_client.MSWAccount(key, log=log)
+        acct.tenants()                        # validates the key
+        if data.get("key") and data.get("remember"):
+            if not kc_set(key):
+                log("(could not save the key in the Keychain)")
+        return {"kind": "key", "acct": acct,
+                "label": "MySonicWall API key"}
+    user, pw = (data.get("user") or "").strip(), data.get("password") or ""
+    if not user or not pw:
+        raise nsm_client.NSMError("Enter your NSM username and password.")
+    cl = nsm_client.NSMClient(log=log)
+    cl.login(user, pw, data.get("code") or "")
+    return {"kind": "password", "client": cl, "label": user}
+
+
+def _all_devices(sess):
+    """(devices, tenants, errors) for a session, every device tagged with
+    tenant_serial (API-key mode) and tenant_name."""
+    if sess["kind"] == "key":
+        acct = sess["acct"]
+        devs, errs = acct.devices()
+        tenants = [{"serial": t["serial"], "name": t["name"]}
+                   for t in acct.tenants()]
+        return devs, tenants, errs
+    cl = sess["client"]
+    names = {t["id"]: t["name"] for t in cl.tenants()}
+    devs = cl.devices()
+    for d in devs:
+        d["tenant_serial"] = ""
+        d["tenant_name"] = names.get(d.get("tenant_id"), d.get("tenant_id"))
+    tenants = [{"serial": "", "name": n} for n in sorted(set(names.values()))]
+    return devs, tenants, {}
+
+
+def _company(cid):
+    conn = db()
+    row = conn.execute("SELECT id,name,nsm_url,nsm_user,firewalls,created_at,"
+                       "last_run_at,last_status,nsm_group FROM companies "
+                       "WHERE id=?", (cid,)).fetchone()
+    conn.close()
+    if not row:
+        return None
+    keys = ("id", "name", "nsm_url", "nsm_user", "firewalls", "created_at",
+            "last_run_at", "last_status", "nsm_group")
+    c = dict(zip(keys, row))
+    try:
+        c["firewalls"] = json.loads(c["firewalls"] or "[]")
+    except ValueError:
+        c["firewalls"] = []
+    return c
+
+
+def companies_page():
+    conn = db()
+    rows = conn.execute(
+        "SELECT c.id,c.name,c.firewalls,c.last_run_at,c.last_status,"
+        "(SELECT MAX(a.id) FROM analyses a WHERE a.company_id=c.id),"
+        "c.nsm_group FROM companies c ORDER BY c.name COLLATE NOCASE"
+    ).fetchall()
+    conn.close()
+    trs = []
+    for cid, name, fws, last, status, aid, grp in rows:
+        try:
+            n = len(json.loads(fws or "[]"))
+        except ValueError:
+            n = 0
+        latest = (f"<a href='/analysis/{aid}'>open latest</a>" if aid
+                  else "<span class='muted'>no runs yet</span>")
+        sync = (f"<br><small class='muted'>&#128279; NSM group "
+                f"{esc(grp)}</small>" if grp else "")
+        trs.append(f"<tr><td><a href='/company/{cid}'><b>{esc(name)}</b></a>"
+                   f"{sync}</td><td>{n}</td><td>{esc(last or '—')}</td>"
+                   f"<td class='muted'>{esc(status or '')}</td>"
+                   f"<td>{latest}</td></tr>")
+    if not trs:
+        trs.append("<tr><td colspan='5' class='muted'>No companies yet — "
+                   "click <b>+ New company</b>.</td></tr>")
+    body = f"""
+<main>
+<p style='margin:0 0 14px'><a href='/'>&larr; Dashboard</a></p>
+<div class='bar'>
+  <h2 style='margin:0;font-size:16px;flex:1'>Companies</h2>
+  <button class='btn sec' id='btngroups'>&#9881; Create companies from NSM
+  groups</button>
+  <a class='btn' href='/company/new'>+ New company</a>
+</div>
+<div class='panel' id='grpwrap' style='display:none'>
+  <h3>Companies from NSM device groups</h3>
+  <div id='grpkey' style='display:none;margin-bottom:10px'>
+    <input type='password' id='apikey' autocomplete='off'
+      placeholder='MySonicWall API key (not saved yet)'
+      style='width:100%;padding:9px 11px;border:1px solid #cdd5dd;
+      border-radius:6px;font-size:14px;box-sizing:border-box'>
+    <label style='display:inline;font-weight:400;font-size:13px'>
+      <input type='checkbox' id='remember' checked> Remember it in this
+      Mac's Keychain</label>
+  </div>
+  <p id='grpmsg' class='muted' style='margin:0 0 10px'></p>
+  <div id='grplist'></div>
+  <div class='bar' id='grpbar' style='display:none;margin:12px 0 0'>
+    <button class='btn' id='btncreate'>Create / update selected</button>
+    <span id='grpres'></span>
+  </div>
+</div>
+<p class='muted' style='margin-top:0'>Each company is a set of firewalls
+managed in SonicWall NSM (cloud, US). A run signs in to NSM, takes a fresh
+EXP backup of each firewall and builds the analysis automatically.</p>
+<div class='bar'><input id='cq' type='search' autocomplete='off'
+  placeholder='Search companies by name, NSM group or status…'
+  style='flex:1'><span id='cqn' class='muted' style='font-size:13px'></span>
+</div>
+<table id='ctab'><tr><th>Company</th><th># Firewalls</th><th>Last run</th>
+<th>Status</th><th></th></tr>{''.join(trs)}
+<tr id='cnone' style='display:none'><td colspan='5' class='muted'>No
+companies match.</td></tr></table>
+</main>
+<script>{GROUPS_JS.replace("__HASKEY__", json.dumps(kc_get() is not None))}
+</script>"""
+    return page("Companies", body, "<span class='sub'>Automatic analysis"
+                "</span>")
+
+
+GROUPS_JS = r"""
+var HASKEY=__HASKEY__, GSID=null, GROUPS=[];
+function $(i){return document.getElementById(i);}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
+  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+async function post(url,obj){var r=await fetch(url,{method:'POST',
+  headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});
+  return r.json();}
+function gmsg(t,c){$('grpmsg').className=c||'muted';$('grpmsg').textContent=t;}
+async function loadGroups(){
+  $('grpwrap').style.display='block';
+  var body={mode:'key'};
+  if(!HASKEY){var k=$('apikey').value.trim();$('grpkey').style.display='block';
+    if(!k){gmsg('Paste your MySonicWall API key, then click the button again.');
+      $('apikey').focus();return;}
+    body.key=k;body.remember=$('remember').checked;}
+  gmsg('Reading firewalls and groups from SonicWall…');
+  $('btngroups').disabled=true;
+  var j=await post('/api/nsm/groups',body);$('btngroups').disabled=false;
+  if(j.error){gmsg(j.error,'err');return;}
+  if(j.key_saved){HASKEY=true;$('grpkey').style.display='none';}
+  $('apikey').value='';GSID=j.session;GROUPS=j.groups;
+  var t=GROUPS.length+' group(s), '+j.total+' firewall(s).';
+  if(j.ungrouped)t+=' '+j.ungrouped+' firewall(s) are not in any group (add them to a company by hand).';
+  gmsg(t);
+  var h="<table><tr><th><input type='checkbox' id='gall'></th><th>NSM group</th>"+
+    "<th>Firewalls</th><th>In the app</th></tr>";
+  GROUPS.forEach(function(g,i){
+    var st=g.company_id?("company exists"+(g.new_count?" — <b>"+g.new_count+
+      " new firewall(s) will be added</b>":" — up to date")):
+      "<span class='ok'>new company</span>";
+    var on=!g.company_id||g.new_count;
+    h+="<tr><td><input type='checkbox' class='g' data-i='"+i+"'"+(on?' checked':'')+
+      "></td><td><b>"+esc(g.name)+"</b></td><td>"+g.firewalls.length+
+      " <small class='muted'>"+esc(g.firewalls.map(function(f){return f.name;}).join(', '))+
+      "</small></td><td>"+st+"</td></tr>";});
+  $('grplist').innerHTML=h+"</table>";$('grpbar').style.display='flex';
+  $('gall').onchange=function(){var v=this.checked;
+    document.querySelectorAll('input.g').forEach(function(x){x.checked=v;});};}
+async function createSel(){
+  var names=[];document.querySelectorAll('input.g:checked').forEach(function(x){
+    names.push(GROUPS[+x.dataset.i].name);});
+  if(!names.length){$('grpres').textContent='Tick at least one group.';return;}
+  $('btncreate').disabled=true;
+  var j=await post('/api/companies/from-groups',{session:GSID,groups:names});
+  $('btncreate').disabled=false;
+  if(j.error){$('grpres').className='err';$('grpres').textContent=j.error;return;}
+  $('grpres').className='ok';$('grpres').textContent='Created '+j.created+
+    ', updated '+j.updated+'.';setTimeout(function(){location.reload();},900);}
+$('btngroups').onclick=loadGroups;$('btncreate').onclick=createSel;
+function filterCompanies(){
+  var q=$('cq').value.trim().toLowerCase(),words=q.split(/\s+/),
+      rows=[].slice.call($('ctab').querySelectorAll('tr')).slice(1)
+        .filter(function(r){return r.id!=='cnone'&&r.querySelector('a');}),
+      shown=0;
+  rows.forEach(function(r){var t=r.textContent.toLowerCase();
+    var ok=words.every(function(w){return t.indexOf(w)>=0;});
+    r.style.display=ok?'':'none';if(ok)shown++;});
+  $('cnone').style.display=(rows.length&&!shown)?'':'none';
+  $('cqn').textContent=q?shown+' of '+rows.length:'';
+  try{sessionStorage.setItem('cq',$('cq').value);}catch(e){}}
+$('cq').oninput=filterCompanies;
+try{var _q=sessionStorage.getItem('cq');if(_q){$('cq').value=_q;}}catch(e){}
+filterCompanies();
+document.addEventListener('keydown',function(e){
+  if(e.key==='/'&&document.activeElement.tagName!=='INPUT'){
+    e.preventDefault();$('cq').focus();}});
+"""
+
+
+COMPANY_JS = r"""
+var CID=__CID__, SAVED=__SAVED__, HASKEY=__HASKEY__, SID=null, DEVICES=null,
+    TENANTS=[], MODE=HASKEY?'saved':'key';
+var PICKED={};SAVED.forEach(function(f){PICKED[f.serial]=f;});
+function $(i){return document.getElementById(i);}
+function msg(t,cls){var m=$('nsmmsg');m.className=cls||'muted';m.textContent=t;}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
+  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function setMode(m){MODE=m;
+  ['saved','key','pw'].forEach(function(x){var e=$('m_'+x);
+    if(e)e.style.display=(x===m?'block':'none');});}
+function signin(){
+  if(MODE==='saved')return {mode:'key'};
+  if(MODE==='key')return {mode:'key',key:$('apikey').value.trim(),
+    remember:$('remember')?$('remember').checked:false};
+  return {mode:'password',user:$('nsmuser').value.trim(),
+    password:$('nsmpass').value,code:$('nsmcode').value.trim()};}
+function clearSecrets(){['apikey','nsmpass','nsmcode'].forEach(function(i){
+  if($(i))$(i).value='';});}
+async function post(url,obj){var r=await fetch(url,{method:'POST',
+  headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});
+  return r.json();}
+async function connect(){
+  msg('Connecting to SonicWall…');$('btnconnect').disabled=true;
+  try{var j=await post('/api/nsm/connect',signin());}
+  catch(e){msg('Error: '+e,'err');$('btnconnect').disabled=false;return;}
+  $('btnconnect').disabled=false;
+  if(j.need_code){msg('NSM wants a two-factor code: enter it and Connect again.','err');return;}
+  if(j.error){msg(j.error,'err');return;}
+  SID=j.session;DEVICES=j.devices;TENANTS=j.tenants||[];clearSecrets();
+  if(j.key_saved){HASKEY=true;}
+  var t=j.devices.length+' firewall(s) in '+TENANTS.length+' tenant(s).';
+  if(j.tenant_errors&&Object.keys(j.tenant_errors).length)
+    t+=' Could not read: '+Object.keys(j.tenant_errors).map(function(k){
+      return k+' ('+j.tenant_errors[k]+')';}).join(', ')+'.';
+  msg('Connected — '+t+' Tick this company’s firewalls, then Save.','ok');
+  renderPick();}
+// quick-select buttons: one per NSM device group (and per tenant when
+// there is more than one tenant)
+var QUICK=[];
+function tenantButtons(){
+  QUICK=[];var groups={};
+  DEVICES.forEach(function(d){if(d.group)groups[d.group]=(groups[d.group]||0)+1;});
+  Object.keys(groups).sort().forEach(function(g){
+    QUICK.push({label:'group '+g,n:groups[g],
+      test:function(d){return d.group===g;}});});
+  if(TENANTS.length>1)TENANTS.forEach(function(t){
+    var n=DEVICES.filter(function(d){return d.tenant_name===t.name;}).length;
+    if(n)QUICK.push({label:'tenant '+t.name,n:n,
+      test:function(d){return d.tenant_name===t.name;}});});
+  return QUICK.map(function(q,i){return "<button class='btn sec small' "+
+    "data-t='"+i+"'>+ all in "+esc(q.label)+" ("+q.n+")</button>";}).join('');}
+function renderPick(){
+  var q=($('fwq').value||'').toLowerCase(),h="<table class='fwpick'><tr><th>"+
+   "<input type='checkbox' id='all' title='Tick / untick all shown'></th>"+
+   "<th>Firewall</th><th>Group</th><th>Serial</th><th>Model</th>"+
+   "<th>Firmware</th><th>Tenant</th><th>Status</th></tr>",shown=0;
+  DEVICES.forEach(function(d,i){
+    var txt=(d.name+' '+d.serial+' '+d.tenant_name+' '+d.model+' '+
+             (d.group||'')).toLowerCase();
+    if(q&&txt.indexOf(q)<0)return;shown++;
+    h+="<tr><td><input type='checkbox' class='fw' data-i='"+i+"'"+
+     (PICKED[d.serial]?' checked':'')+"></td><td><b>"+esc(d.name)+"</b></td><td>"+
+     esc(d.group||'')+"</td><td>"+esc(d.serial)+"</td><td>"+esc(d.model)+"</td><td>"+esc(d.firmware)+
+     "</td><td>"+esc(d.tenant_name)+"</td><td>"+
+     (d.online?"<span class='ok'>online</span>":"<span class='err'>offline</span>")+
+     "</td></tr>";});
+  $('pick').innerHTML=h+"</table>";$('tenbtns').innerHTML=tenantButtons();
+  $('pickwrap').style.display='block';pickedCount();
+  function setPick(x){var d=DEVICES[+x.dataset.i];
+    if(x.checked)PICKED[d.serial]=d;else delete PICKED[d.serial];pickedCount();}
+  document.querySelectorAll('input.fw').forEach(function(x){
+    x.onchange=function(){setPick(x);};});
+  $('all').onchange=function(){var v=this.checked;
+    document.querySelectorAll('input.fw').forEach(function(x){
+      x.checked=v;setPick(x);});};
+  document.querySelectorAll('#tenbtns button').forEach(function(b){
+    b.onclick=function(){var q=QUICK[+b.dataset.t];
+      DEVICES.forEach(function(d){if(q.test(d))PICKED[d.serial]=d;});
+      renderPick();};});}
+function pickedCount(){$('pickcount').textContent=
+  Object.keys(PICKED).length+' selected';}
+async function save(){
+  var name=$('cname').value.trim();
+  if(!name){$('savemsg').className='err';$('savemsg').textContent='Enter a company name.';return;}
+  var fws=[];for(var k in PICKED){var d=PICKED[k];fws.push({serial:d.serial,
+    name:d.name,model:d.model||'',group:d.group||'',
+    tenant_serial:d.tenant_serial||'',tenant_name:d.tenant_name||''});}
+  var j=await post('/api/company/save',{id:CID,name:name,
+    nsm_user:$('nsmuser')?$('nsmuser').value.trim():'',firewalls:fws});
+  if(j.error){$('savemsg').className='err';$('savemsg').textContent=j.error;return;}
+  if(!CID){location='/company/'+j.id;return;}
+  $('savemsg').className='ok';
+  $('savemsg').textContent='Saved — '+fws.length+' firewall(s).';
+  setTimeout(function(){location.reload();},700);}
+async function run(){
+  if(!CID){msg('Save the company first.','err');return;}
+  var body=SID?{session:SID}:signin();
+  $('btnrun').disabled=true;var lg=$('runlog');lg.style.display='block';
+  lg.textContent='Starting…\n';
+  var j=await post('/api/company/'+CID+'/run',body);
+  if(j.error){lg.textContent+=j.error+'\n';$('btnrun').disabled=false;return;}
+  clearSecrets();poll(j.job);}
+async function poll(id){
+  var r=await fetch('/api/job/'+id);var j=await r.json();var lg=$('runlog');
+  lg.textContent=j.log.join('\n');lg.scrollTop=lg.scrollHeight;
+  if(j.status==='running'){setTimeout(function(){poll(id);},2000);return;}
+  $('btnrun').disabled=false;
+  if(j.need_code){msg('NSM wants a two-factor code: enter it and Run again.','err');return;}
+  if(j.analysis){lg.textContent+='\n\nDone — opening the analysis…';
+    setTimeout(function(){location='/analysis/'+j.analysis;},1200);}
+  else{lg.textContent+='\n\nFAILED: '+(j.error||'unknown error');}}
+async function forgetKey(){
+  if(!confirm('Remove the saved MySonicWall API key from this Mac’s Keychain?'))return;
+  await post('/api/nsm/forget',{});location.reload();}
+async function delCompany(){
+  if(!confirm('Delete this company? Its past analyses are kept (they move to the ad-hoc list).'))return;
+  var j=await post('/api/company/'+CID+'/delete',{});
+  if(j.ok)location='/companies';}
+$('btnconnect').onclick=connect;$('btnsave').onclick=save;
+if($('btnrun'))$('btnrun').onclick=run;
+$('fwq').oninput=function(){if(DEVICES)renderPick();};
+setMode(MODE);
+"""
+
+
+def _signin_panel(c):
+    """Sign-in options: saved API key (Keychain) / paste a key / password."""
+    has_key = kc_get() is not None
+    remember = ("<label style='display:inline;font-weight:400;font-size:13px'>"
+                "<input type='checkbox' id='remember' checked> Remember it in "
+                "this Mac's Keychain</label>") if kc_available() else (
+        "<small class='muted'>(used for this session only)</small>")
+    saved = (f"""<div id='m_saved'><p style='margin:0'>&#128273; Using the
+  <b>MySonicWall API key saved in the Keychain</b>.
+  <a href='#' onclick="setMode('key');return false">use a different key</a> ·
+  <a href='#' onclick='forgetKey();return false' class='err'>forget key</a>
+  </p></div>""" if has_key else "")
+    return f"""
+<div class='panel'>
+  <h3>SonicWall sign-in</h3>
+  {saved}
+  <div id='m_key' style='display:none'>
+    <input type='password' id='apikey' autocomplete='off'
+      placeholder='MySonicWall API key' style='width:100%;padding:9px 11px;
+      border:1px solid #cdd5dd;border-radius:6px;font-size:14px;
+      box-sizing:border-box'>
+    <div style='margin-top:6px'>{remember}
+      <a href='#' style='font-size:13px;margin-left:10px'
+         onclick="setMode('pw');return false">sign in with NSM username &amp;
+         password instead</a></div>
+  </div>
+  <div id='m_pw' style='display:none'>
+    <div class='grid3'>
+      <input id='nsmuser' placeholder='NSM username / email'
+             value="{esc(c.get('nsm_user') or '', quote=True)}"
+             autocomplete='username'>
+      <input id='nsmpass' type='password' placeholder='Password'
+             autocomplete='current-password'>
+      <input id='nsmcode' placeholder='2FA code' inputmode='numeric'
+             autocomplete='one-time-code'>
+    </div>
+    <div style='margin-top:6px;font-size:13px'>Password and code are used for
+    this session only. <a href='#' onclick="setMode('key');return false">use
+    an API key instead</a></div>
+  </div>
+  <div class='bar' style='margin:12px 0 0'>
+    <button class='btn sec' id='btnconnect'>Connect &amp; list all firewalls
+    </button>
+    {"<button class='btn' id='btnrun'>&#9654; Run analysis now</button>"
+     if c.get('id') else ""}
+    <span id='nsmmsg' class='muted'></span>
+  </div>
+  <pre id='runlog' style='margin-top:14px'></pre>
+</div>""", has_key
+
+
+def company_page(cid):
+    c = _company(cid) if cid else {"id": None, "name": "", "nsm_user": "",
+                                    "firewalls": [], "nsm_url": ""}
+    if c is None:
+        return None
+    hist = ""
+    if cid:
+        conn = db()
+        rows = conn.execute(
+            "SELECT id,name,processed_at,num_firewalls FROM analyses "
+            "WHERE company_id=? ORDER BY id DESC", (cid,)).fetchall()
+        conn.close()
+        trs = "".join(f"<tr><td><a href='/analysis/{a}'>{esc(n)}</a></td>"
+                      f"<td>{esc(t or '—')}</td><td>{nf or 0}</td></tr>"
+                      for a, n, t, nf in rows) or (
+            "<tr><td colspan='3' class='muted'>No runs yet.</td></tr>")
+        hist = ("<div class='panel'><h3>Analysis history</h3><table><tr>"
+                "<th>Analysis</th><th>Processed</th><th># Firewalls</th></tr>"
+                f"{trs}</table></div>")
+    saved = "".join(
+        f"<tr><td><b>{esc(f.get('name'))}</b></td><td>{esc(f.get('serial'))}"
+        f"</td><td>{esc(f.get('model') or '')}</td>"
+        f"<td>{esc(f.get('group') or '')}</td></tr>"
+        for f in c["firewalls"]) or (
+        "<tr><td colspan='4' class='muted'>None selected yet — connect below "
+        "and tick the firewalls.</td></tr>")
+    signin, has_key = _signin_panel(c)
+    del_link = ("<a href='#' onclick='delCompany();return false' "
+                "class='err' style='font-size:13px'>Delete company</a>"
+                if cid else "")
+    js = (COMPANY_JS.replace("__CID__", json.dumps(cid))
+          .replace("__HASKEY__", json.dumps(has_key))
+          .replace("__SAVED__",
+                   json.dumps(c["firewalls"]).replace("</", "<\\/")))
+    body = f"""
+<main>
+<p style='margin:0 0 14px'><a href='/companies'>&larr; Companies</a></p>
+<div class='panel'>
+  <h3>Company</h3>
+  <input type='text' id='cname' value="{esc(c['name'], quote=True)}"
+         placeholder='e.g. Fidelity Bank'>
+</div>
+<div class='panel'>
+  <h3>Firewalls in this company ({len(c['firewalls'])})</h3>
+  {(f"<p style='margin:-4px 0 10px;font-size:13px'>&#128279; Linked to NSM "
+    f"group <b>{esc(c['nsm_group'])}</b>: each run adds any new firewall "
+    "NSM puts in that group.</p>") if c.get('nsm_group') else ""}
+  <table><tr><th>Firewall</th><th>Serial</th><th>Model</th><th>Group</th></tr>
+  {saved}</table>
+</div>
+{signin}
+<div class='panel' id='pickwrap' style='display:none'>
+  <h3>All firewalls in your SonicWall account
+    <span id='pickcount' class='muted' style='font-weight:400;font-size:13px'>
+    </span></h3>
+  <div class='bar'><input id='fwq'
+    placeholder='Filter by name, group, serial, model or tenant…'></div>
+  <div id='tenbtns' style='margin:-6px 0 10px'></div>
+  <div id='pick'></div>
+</div>
+<div class='bar'>
+  <button class='btn' id='btnsave'>Save company</button>
+  <span id='savemsg'></span><span style='flex:1'></span>{del_link}
+</div>
+{hist}
+</main>
+<script>{js}</script>"""
+    return page(c["name"] or "New company", body,
+                "<span class='sub'>Automatic analysis — company</span>")
+
+
+def api_nsm_connect(body):
+    data = json.loads(body or b"{}")
+    lines = []
+    try:
+        sess = _sign_in(data, lines.append)
+        devs, tenants, terrs = _all_devices(sess)
+    except nsm_client.NeedTwoFactor:
+        return 200, {"need_code": True}
+    except nsm_client.NSMError as e:
+        _write_nsm_log("connect", lines)
+        return 200, {"error": str(e)}
+    _write_nsm_log("connect", lines)
+    sid = _new_session(**sess)
+    return 200, {"session": sid, "tenants": tenants, "devices": devs,
+                 "tenant_errors": terrs,
+                 "key_saved": kc_get() is not None}
+
+
+def _groups_from(devs):
+    """{group name: [firewall]} from an NSM device list."""
+    groups = {}
+    for d in devs:
+        g = (d.get("group") or "").strip()
+        if g:
+            groups.setdefault(g, []).append(d)
+    return groups
+
+
+def api_nsm_groups(body):
+    """Preview companies-from-groups: every NSM device group with its
+    firewalls, and whether a company for it already exists."""
+    data = json.loads(body or b"{}")
+    lines = []
+    try:
+        sess = _sign_in(dict(data, mode="key"), lines.append)
+        devs, _, terrs = _all_devices(sess)
+    except nsm_client.NSMError as e:
+        _write_nsm_log("groups", lines)
+        return 200, {"error": str(e)}
+    _write_nsm_log("groups", lines)
+    sid = _new_session(**sess)
+    SESSIONS[sid]["devices"] = devs
+    conn = db()
+    existing = {}
+    for cid, name, grp, fws in conn.execute(
+            "SELECT id,name,nsm_group,firewalls FROM companies"):
+        try:
+            have = {f["serial"] for f in json.loads(fws or "[]")}
+        except ValueError:
+            have = set()
+        existing[(grp or name).strip().lower()] = (cid, have)
+    conn.close()
+    out = []
+    for g, fws in sorted(_groups_from(devs).items(), key=lambda kv:
+                         kv[0].lower()):
+        cid, have = existing.get(g.lower(), (None, set()))
+        out.append({"name": g, "company_id": cid,
+                    "new_count": len([f for f in fws
+                                      if f["serial"] not in have])
+                    if cid else 0,
+                    "firewalls": [{"name": f["name"], "serial": f["serial"]}
+                                  for f in fws]})
+    return 200, {"session": sid, "groups": out, "total": len(devs),
+                 "ungrouped": len([d for d in devs if not d.get("group")]),
+                 "tenant_errors": terrs, "key_saved": kc_get() is not None}
+
+
+def api_companies_from_groups(body):
+    """Create a company per ticked NSM group (or add the group's new
+    firewalls to the existing company for it). Group companies stay linked:
+    later runs add firewalls that join the group in NSM."""
+    data = json.loads(body or b"{}")
+    sess = _session(data.get("session"))
+    if not sess or "devices" not in sess:
+        return 400, {"error": "Session expired — click the button again."}
+    groups = _groups_from(sess["devices"])
+    created = updated = 0
+    conn = db()
+    rows = conn.execute("SELECT id,name,nsm_group,firewalls FROM companies"
+                        ).fetchall()
+    by_key = {(grp or name).strip().lower(): (cid, fws)
+              for cid, name, grp, fws in rows}
+    for g in data.get("groups") or []:
+        if g not in groups:
+            continue
+        fresh = [_clean_fw(d) for d in groups[g]]
+        hit = by_key.get(g.lower())
+        if hit:
+            cid, fws = hit
+            try:
+                cur = json.loads(fws or "[]")
+            except ValueError:
+                cur = []
+            have = {f["serial"] for f in cur}
+            add = [f for f in fresh if f["serial"] not in have]
+            conn.execute("UPDATE companies SET firewalls=?,nsm_group=? "
+                         "WHERE id=?", (json.dumps(cur + add), g, cid))
+            updated += 1
+        else:
+            conn.execute(
+                "INSERT INTO companies(name,nsm_url,nsm_user,firewalls,"
+                "created_at,nsm_group) VALUES(?,?,?,?,?,?)",
+                (g, nsm_client.DEFAULT_BASE, "", json.dumps(fresh),
+                 datetime.now().strftime("%Y-%m-%d %H:%M"), g))
+            created += 1
+    conn.commit()
+    conn.close()
+    return 200, {"created": created, "updated": updated}
+
+
+def api_nsm_forget(body):
+    kc_delete()
+    return 200, {"ok": True}
+
+
+def _write_nsm_log(kind, lines, cid=None):
+    """Keep the (redacted) NSM API exchange for troubleshooting."""
+    d = os.path.join(COMPANIES_DIR, str(cid) if cid else "_connect")
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, f"nsm-{kind}-{datetime.now():%Y%m%d-%H%M%S}.log")
+    with open(p, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return p
+
+
+def _clean_fw(f):
+    return {"serial": str(f.get("serial", "")).strip(),
+            "name": str(f.get("name") or f.get("serial") or ""),
+            "model": str(f.get("model") or ""),
+            "group": str(f.get("group") or ""),
+            "tenant_serial": str(f.get("tenant_serial") or ""),
+            "tenant_name": str(f.get("tenant_name") or "")}
+
+
+def api_company_save(body):
+    data = json.loads(body or b"{}")
+    name = (data.get("name") or "").strip()
+    if not name:
+        return 400, {"error": "company name is required"}
+    fws = [_clean_fw(f) for f in (data.get("firewalls") or [])
+           if f.get("serial")]
+    conn = db()
+    if data.get("id"):
+        conn.execute("UPDATE companies SET name=?,nsm_user=?,firewalls=? "
+                     "WHERE id=?", (name, data.get("nsm_user") or "",
+                                    json.dumps(fws), int(data["id"])))
+        cid = int(data["id"])
+    else:
+        cur = conn.execute(
+            "INSERT INTO companies(name,nsm_url,nsm_user,firewalls,created_at)"
+            " VALUES(?,?,?,?,?)",
+            (name, nsm_client.DEFAULT_BASE, data.get("nsm_user") or "",
+             json.dumps(fws), datetime.now().strftime("%Y-%m-%d %H:%M")))
+        cid = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return 200, {"id": cid}
+
+
+def api_company_delete(cid):
+    conn = db()
+    conn.execute("UPDATE analyses SET company_id=NULL WHERE company_id=?",
+                 (cid,))
+    conn.execute("DELETE FROM companies WHERE id=?", (cid,))
+    conn.commit()
+    conn.close()
+    return 200, {"ok": True}
+
+
+def api_company_run(cid, body):
+    c = _company(cid)
+    if not c:
+        return 404, {"error": "company not found"}
+    if not c["firewalls"] and not c.get("nsm_group"):
+        return 400, {"error": "No firewalls selected for this company — "
+                              "connect, tick them and Save first."}
+    data = json.loads(body or b"{}")
+    jid = secrets.token_hex(8)
+    job = {"log": [], "status": "running", "analysis": None, "error": None,
+           "need_code": False}
+    JOBS[jid] = job
+    threading.Thread(target=_run_company, daemon=True,
+                     args=(job, c, _session(data.get("session")), data)
+                     ).start()
+    return 200, {"job": jid}
+
+
+def _locate(acct, fws, log):
+    """API-key mode: map each firewall serial to the tenant that holds it
+    NOW. Try each firewall's saved tenant first; anything not found there is
+    looked up across every tenant (firewalls moved to a new tenant)."""
+    tenants = {t["serial"]: t for t in acct.tenants()}
+    where, missing = {}, []
+    by_tenant = {}
+    for f in fws:
+        by_tenant.setdefault(f.get("tenant_serial") or "", []).append(f)
+    for ts, group in by_tenant.items():
+        if ts in tenants:
+            devs, errs = acct.devices(only={ts})
+            have = {d["serial"]: d for d in devs}
+            for f in group:
+                if f["serial"] in have:
+                    where[f["serial"]] = tenants[ts]
+                else:
+                    missing.append(f)
+        else:
+            missing += group
+    if missing:
+        log(f"Looking up {len(missing)} firewall(s) across all tenants…")
+        devs, errs = acct.devices()
+        have = {d["serial"]: d for d in devs}
+        for f in missing:
+            d = have.get(f["serial"])
+            if d:
+                where[f["serial"]] = tenants[d["tenant_serial"]]
+                if f.get("tenant_serial") and \
+                        f["tenant_serial"] != d["tenant_serial"]:
+                    log(f"{f['name']} moved to tenant '{d['tenant_name']}'")
+    return where
+
+
+FULL_RUN = {"job": None}               # one full run at a time
+FULL_RUN_PHRASE = "RUN ALL"
+
+
+def _full_run_scope():
+    conn = db()
+    rows = conn.execute("SELECT id,firewalls,nsm_group FROM companies"
+                        ).fetchall()
+    conn.close()
+    comps = fws = 0
+    for _, f, grp in rows:
+        try:
+            n = len(json.loads(f or "[]"))
+        except ValueError:
+            n = 0
+        if n or grp:
+            comps += 1
+            fws += n
+    return {"companies": comps, "firewalls": fws}
+
+
+def api_full_run(body):
+    """Run every company. Gate-kept: the caller must send the exact
+    confirmation phrase, a saved API key is required, and only one full run
+    may be going at a time."""
+    data = json.loads(body or b"{}")
+    if (data.get("confirm") or "").strip() != FULL_RUN_PHRASE:
+        return 400, {"error": f"Type {FULL_RUN_PHRASE} to confirm."}
+    cur = FULL_RUN["job"]
+    if cur and JOBS.get(cur, {}).get("status") == "running":
+        return 409, {"error": "A full run is already in progress.",
+                     "job": cur}
+    new_key = (data.get("key") or "").strip()
+    if kc_get() is None and not new_key:
+        return 400, {"error": "No MySonicWall API key is saved — paste one "
+                              "below.", "need_key": True}
+    # sign in before anything starts, so a bad key is reported right here
+    try:
+        sess = _sign_in({"mode": "key", "key": new_key,
+                         "remember": bool(new_key)}, lambda l: None)
+    except nsm_client.NSMError as e:
+        return 400, {"error": f"Could not sign in to SonicWall: {e}",
+                     "need_key": "API key" in str(e)}
+    # every company is listed as queued before the run starts, so the
+    # first progress poll already shows the whole queue
+    conn = db()
+    ids = [r[0] for r in conn.execute(
+        "SELECT id FROM companies ORDER BY name COLLATE NOCASE")]
+    conn.close()
+    comps = [c for c in (_company(i) for i in ids)
+             if c and (c["firewalls"] or c.get("nsm_group"))]
+    jid = secrets.token_hex(8)
+    JOBS[jid] = {"log": [f"Full run: {len(comps)} companies, one at a "
+                         "time."],
+                 "status": "running", "analysis": None, "error": None,
+                 "need_code": False, "done": 0, "total": len(comps),
+                 "companies": [{"id": c["id"], "name": c["name"],
+                                "status": "waiting", "analysis": None}
+                               for c in comps]}
+    FULL_RUN["job"] = jid
+    print(f"[full run] started: {len(comps)} companies", flush=True)
+    threading.Thread(target=_full_run, daemon=True,
+                     args=(JOBS[jid], comps, sess)).start()
+    return 200, {"job": jid}
+
+
+def _full_run(job, comps, sess):
+    """One company at a time, using NSM's newest scheduled backups (no
+    waiting on NSM). Firewall and backup listings are fetched once and
+    shared by every company in the run."""
+    def log(line):
+        job["log"].append(line)
+    try:
+        sess["acct"].set_cache(15 * 60)
+        for i, c in enumerate(comps):
+            row = job["companies"][i]
+            row["status"] = "running"
+            log(f"[{i + 1}/{len(comps)}] {c['name']}…")
+            print(f"[full run] {i + 1}/{len(comps)} {c['name']}", flush=True)
+            sub = {"log": [], "status": "running", "analysis": None,
+                   "error": None, "need_code": False}
+            row["_log"] = sub["log"]               # live, for progress
+            row["_n"] = len(c["firewalls"]) or 1
+            try:
+                _run_company(sub, c, sess, {})
+            except Exception as e:                 # keep going
+                sub["status"], sub["error"] = "failed", str(e)
+            row.pop("_log", None)
+            row["analysis"] = sub["analysis"]
+            if sub["status"] == "done":
+                row["status"] = "done"
+                log(f"    done — analysis {sub['analysis']}")
+            else:
+                row["status"] = "failed"
+                row["error"] = sub["error"] or "failed"
+                log(f"    FAILED: {row['error']}")
+            job["done"] = i + 1
+        sess["acct"].set_cache(0)
+        ok = sum(1 for r in job["companies"] if r["status"] == "done")
+        log(f"Finished: {ok} of {len(comps)} companies analysed.")
+        print(f"[full run] finished: {ok} of {len(comps)} analysed",
+              flush=True)
+        job["status"] = "done"
+    except Exception as e:
+        job["error"] = str(e)
+        job["status"] = "failed"
+        log("Error: " + str(e))
+        print(f"[full run] stopped: {e}", flush=True)
+    for r in job["companies"]:                 # never leave "queued" behind
+        if r["status"] in ("waiting", "running"):
+            r["status"] = "skipped"
+
+
+def full_run_view(job):
+    """A full-run job for the browser: last log lines and, for the company
+    being worked on, its percent + current step."""
+    view = dict(job, log=job["log"][-8:], companies=[])
+    for r in job["companies"]:
+        r2 = {k: v for k, v in r.items() if not k.startswith("_")}
+        if r["status"] == "running":
+            r2["pct"], r2["step"] = run_progress(
+                list(r.get("_log") or []), r.get("_n", 1))
+        view["companies"].append(r2)
+    return view
+
+
+def run_progress(lines, n_fw):
+    """(percent, short text) for a company run, from its live log."""
+    pct, txt = 5, "starting"
+    got = 0
+    for ln in lines:
+        if ln.startswith(("Signing in", "Using the open")):
+            pct, txt = 8, "signing in"
+        elif ln.startswith(("NSM group", "Looking up")):
+            pct, txt = 12, "checking NSM group"
+        elif ln.startswith("Requesting"):
+            pct, txt = 18, "finding backups"
+        elif ln.startswith("Tenant "):
+            pct, txt = 25, "listing backups"
+        elif ln.startswith("Waiting for fresh"):
+            pct, txt = 30, "waiting for NSM backup"
+        elif ln.startswith("Downloading EXP"):
+            pct, txt = 35, f"downloading 0 of {n_fw}"
+        elif ": downloaded " in ln:
+            got += 1
+            pct = 35 + int(45 * got / max(n_fw, 1))
+            txt = f"downloading {got} of {n_fw}"
+        elif ln.startswith("Building the analysis"):
+            pct, txt = 85, "building analysis"
+    return pct, txt
+
+
+def _run_company(job, c, sess, data):
+    log_lines = []
+
+    def log(line):
+        job["log"].append(line)
+        log_lines.append(line)
+
+    def api_log(line):
+        log_lines.append(line)            # full API trace: file only
+    tmp = tempfile.mkdtemp(prefix="nsm-")
+    status = "FAILED"
+    try:
+        if sess:
+            log(f"Using the open SonicWall session ({sess['label']}).")
+        else:
+            log("Signing in to SonicWall…")
+            sess = _sign_in(data, api_log)
+        if sess["kind"] == "key":
+            sess["acct"].set_log(api_log)
+        else:
+            sess["client"]._log = api_log
+        fws = c["firewalls"]
+        if c.get("nsm_group") and sess["kind"] == "key":
+            devs, _ = sess["acct"].devices()
+            have = {f["serial"] for f in fws}
+            ingrp = [d for d in devs if d.get("group") == c["nsm_group"]]
+            add = [_clean_fw(d) for d in ingrp if d["serial"] not in have]
+            if add:
+                fws = fws + add
+                c["firewalls"] = fws
+                log(f"NSM group '{c['nsm_group']}': added "
+                    + ", ".join(f["name"] for f in add))
+                conn = db()
+                conn.execute("UPDATE companies SET firewalls=? WHERE id=?",
+                             (json.dumps(fws), c["id"]))
+                conn.commit()
+                conn.close()
+            gone = have - {d["serial"] for d in ingrp}
+            if gone:
+                log(f"Note: {len(gone)} firewall(s) in this company are no "
+                    f"longer in NSM group '{c['nsm_group']}' — kept; remove "
+                    "them on the company page if they left.")
+        names = {f["serial"]: f["name"] for f in fws}
+        log(f"Requesting fresh EXP backups for {len(fws)} firewall(s): "
+            + ", ".join(f["name"] for f in fws))
+        got, errs = {}, {}
+        if sess["kind"] == "key":
+            where = _locate(sess["acct"], fws, log)
+            for f in fws:
+                if f["serial"] not in where:
+                    errs[f["serial"]] = ("not found in any NSM tenant this "
+                                         "API key can see")
+            groups = {}
+            for s, t in where.items():
+                groups.setdefault(t["serial"], (t, []))[1].append(s)
+            for t, serials in groups.values():
+                log(f"Tenant '{t['name']}': {len(serials)} firewall(s)")
+                g, e = nsm_client.fetch_fresh_exps(
+                    sess["acct"].client(t), serials, tmp, log)
+                got.update(g)
+                errs.update(e)
+            # remember where each firewall lives now
+            changed = False
+            for f in fws:
+                t = where.get(f["serial"])
+                if t and f.get("tenant_serial") != t["serial"]:
+                    f["tenant_serial"], f["tenant_name"] = t["serial"], t["name"]
+                    changed = True
+            if changed:
+                conn = db()
+                conn.execute("UPDATE companies SET firewalls=? WHERE id=?",
+                             (json.dumps(fws), c["id"]))
+                conn.commit()
+                conn.close()
+        else:
+            cl = sess["client"]
+            cl.use_all_tenants()
+            got, errs = nsm_client.fetch_fresh_exps(
+                cl, [f["serial"] for f in fws], tmp, log)
+        notes, blobs = [], []
+        for s, (path, ts, fresh) in got.items():
+            with open(path, "rb") as fh:
+                blobs.append((f"{names.get(s, s)}_{s}.exp", fh.read()))
+            if not fresh:
+                age = (time.time() - ts) / 86400
+                notes.append(
+                    f"NSM: {names.get(s, s)} ({s}): config from NSM's "
+                    "scheduled backup of "
+                    + time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+                    + (f" — {age:.0f} days old; check NSM's backup schedule"
+                       if age > 7 else ""))
+        for s, e in errs.items():
+            notes.append(f"NSM: {names.get(s, s)} ({s}): not included — {e}")
+            log(f"{names.get(s, s)}: {e}")
+        if not blobs:
+            raise nsm_client.NSMError("No EXP backups could be downloaded.")
+        log(f"Building the analysis from {len(blobs)} EXP file(s)…")
+        code_, res = create_analysis(
+            f"{c['name']} — {datetime.now():%b %d %Y %H:%M}", blobs,
+            company_id=c["id"], notes=notes)
+        if code_ != 200:
+            raise nsm_client.NSMError(res.get("error") or "analysis failed")
+        job["analysis"] = res["id"]
+        status = (f"OK — {len(blobs)}/{len(fws)} firewall(s)"
+                  + (f", {len(notes)} note(s)" if notes else ""))
+        job["status"] = "done"
+    except nsm_client.NeedTwoFactor as e:
+        job["need_code"] = True
+        job["error"] = str(e)
+        job["status"] = "failed"
+        status = "needs 2FA code"
+    except Exception as e:
+        job["error"] = str(e)
+        job["status"] = "failed"
+        status = "FAILED: " + str(e)[:120]
+        log("Error: " + str(e))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        p = _write_nsm_log("run", log_lines, c["id"])
+        job["log"].append(f"(API log saved: {p})")
+    conn = db()
+    conn.execute("UPDATE companies SET last_run_at=?,last_status=? WHERE id=?",
+                 (datetime.now().strftime("%Y-%m-%d %H:%M"), status, c["id"]))
+    conn.commit()
+    conn.close()
+
+
+def _same_origin(handler):
+    """JSON-only + same-origin check for the NSM/company endpoints, so a web
+    page elsewhere cannot drive them through the browser."""
+    ctype = (handler.headers.get("Content-Type") or "").split(";")[0].strip()
+    if ctype != "application/json":
+        return False
+    origin = handler.headers.get("Origin")
+    if origin:
+        host = handler.headers.get("Host") or ""
+        return origin in (f"http://{host}",)
+    return True
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "AuditHat/1.0"
 
@@ -1109,6 +2762,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        if ctype.startswith(("text/html", "application/json")) and \
+                not any(k.lower() == "cache-control" for k in (headers or {})):
+            self.send_header("Cache-Control", "no-store")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -1134,6 +2790,34 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(home_page())
             if path == "/new":
                 return self._send(wizard_page())
+            if path == "/adhoc":
+                return self._send(adhoc_page())
+            if path == "/companies":
+                return self._send(companies_page())
+            if path == "/company/new":
+                return self._send(company_page(None))
+            m = re.fullmatch(r"/company/(\d+)", path)
+            if m:
+                doc = company_page(int(m.group(1)))
+                if doc is None:
+                    return self._send("<h3>Company not found. "
+                                      "<a href='/companies'>Companies</a></h3>",
+                                      404)
+                return self._send(doc)
+            m = re.fullmatch(r"/api/job/([0-9a-f]+)", path)
+            if m:
+                job = JOBS.get(m.group(1))
+                if not job:
+                    return self._json({"error": "unknown job"}, 404)
+                if "companies" in job:              # full run: slim view
+                    return self._json(full_run_view(job))
+                return self._json(job)
+            if path == "/api/full-run":
+                jid = FULL_RUN["job"]
+                job = JOBS.get(jid) if jid else None
+                if not job:
+                    return self._json({"job": None})
+                return self._json(dict(full_run_view(job), job=jid))
             if path == "/standards":
                 return self._send(standards_page())
             if path == "/settings":
@@ -1172,6 +2856,31 @@ class Handler(BaseHTTPRequestHandler):
         try:
             path = self.path.split("?", 1)[0]
             body = self._read_body()
+            if path.startswith(("/api/nsm/", "/api/company/",
+                                "/api/companies/")):
+                if not _same_origin(self):
+                    return self._json({"error": "forbidden"}, 403)
+                if path == "/api/nsm/connect":
+                    return self._json(*reversed(api_nsm_connect(body)))
+                if path == "/api/nsm/groups":
+                    return self._json(*reversed(api_nsm_groups(body)))
+                if path == "/api/companies/full-run":
+                    return self._json(*reversed(api_full_run(body)))
+                if path == "/api/companies/from-groups":
+                    return self._json(*reversed(
+                        api_companies_from_groups(body)))
+                if path == "/api/nsm/forget":
+                    return self._json(*reversed(api_nsm_forget(body)))
+                if path == "/api/company/save":
+                    return self._json(*reversed(api_company_save(body)))
+                m = re.fullmatch(r"/api/company/(\d+)/run", path)
+                if m:
+                    return self._json(*reversed(
+                        api_company_run(int(m.group(1)), body)))
+                m = re.fullmatch(r"/api/company/(\d+)/delete", path)
+                if m:
+                    return self._json(*reversed(
+                        api_company_delete(int(m.group(1)))))
             if path == "/api/analyze":
                 code, obj = api_analyze(body)
                 return self._json(obj, code)
@@ -1198,6 +2907,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     os.makedirs(ANALYSES_DIR, exist_ok=True)
     db().close()
+    threading.Thread(target=backfill_metrics, daemon=True).start()
     srv = None
     for port in PORTS:
         try:

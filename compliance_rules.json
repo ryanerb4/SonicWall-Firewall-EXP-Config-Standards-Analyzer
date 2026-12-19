@@ -41,8 +41,8 @@
     "_note": "The admin interface (HTTPS/HTTP/SNMP) and SSH may ONLY be reachable from the LAN zone, and must be IP-restricted to at most max_source_ips. Every other zone — VPN, WAN, and all other VLANs — must be denied management access. To also permit IP-restricted WAN/GMS management, add \"WAN\" to admin_allowed_zones. Unrestricted (Any-source) management access is a red flag."
   },
   "nsm": {
-    "required": true,
-    "_note": "The fleet is managed centrally by NSM from the RT Datacenter. Each firewall must have the GMS/NSM management channel enabled (gmsServerEnable=on) AND a management access rule whose Source is management.external_mgmt_source (or one of its legacy names). Set required to false to skip this rule."
+    "required": false,
+    "_note": "The fleet is managed centrally by NSM from the RT Datacenter. Each firewall must have the GMS/NSM management channel enabled (gmsServerEnable=on) AND a management access rule whose Source is management.external_mgmt_source (or one of its legacy names). Set required to true to check this (it is off: no compliance rule and no 'Missing NSM rules' ticket)."
   },
   "vpn": {
     "sslvpn_requires_mfa": true,
@@ -60,6 +60,18 @@
       "Entra"
     ],
     "_note": "If SSL VPN is configured, DUO or Entra (SAML) MFA is REQUIRED. Directory should be AD/LDAP or Entra."
+  },
+  "password_policy": {
+    "min_length": 14,
+    "require_complexity": true,
+    "min_character_classes": 3,
+    "_note": "Local firewall accounts (admins and VPN users) must have a password policy of at least min_length characters, with complexity forcing at least min_character_classes of: upper case, lower case, number, symbol. SonicOS: DEVICE > Settings > Administration > Password constraints. Checked from minPasswordLength, passwordComplexity and the pwd*Num minimum counts."
+  },
+  "login_lockout": {
+    "required": true,
+    "max_attempts": 10,
+    "min_lockout_minutes": 60,
+    "_note": "Brute-force protection: DEVICE > Settings > Administration > Login Security. The administrator/user lockout covers both management (admin) logins and user / SSL VPN logins. Lockout must be ON, lock after at most max_attempts failed logins, and stay locked for at least min_lockout_minutes. Checked from loginFailLockoutEnable, loginFailMaxRate, loginFailDuration, loginFailLockoutTime (plus loginAttemptCLI for the CLI)."
   },
   "external_services": {
     "wan_inbound_any_source_is_red_flag": true,

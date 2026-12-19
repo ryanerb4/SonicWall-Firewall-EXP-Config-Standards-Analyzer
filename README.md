@@ -59,6 +59,64 @@ Click a thumbnail for the full-page capture:
 | **Remediation tickets** (steps, why, standard) | **Web app home** (analysis history) |
 | [<img src="samples/screenshots/remediation.png" width="440" alt="Remediation tickets report">](samples/screenshots/remediation.png) | [<img src="samples/screenshots/app-home.png" width="440" alt="Web app home screen">](samples/screenshots/app-home.png) |
 
+## Automatic company analysis (SonicWall NSM)
+The home page offers two ways to audit:
+
+- **Ad-hoc analysis**: upload EXP exports by hand (the original workflow).
+- **Automatic — companies**: set up a company once. Connect to SonicWall,
+  tick the company's firewalls from the full list (every tenant your account
+  can see) and save. Each **Run analysis now** runs NSM's scheduled EXP
+  backup for those firewalls, downloads the fresh backups and builds the
+  analysis. No manual uploads.
+
+Notes:
+- **Sign-in: a MySonicWall API key** (recommended; works with 2FA and an
+  external IdP such as Okta). Generate it in MySonicWall (Users Access
+  Management / User List > Generate API Key); SonicWall may need to enable
+  API access for the account first. A read-only user's key is enough to list
+  firewalls and download backups; if it may not start a backup, the newest
+  existing backup is used and noted. On macOS the key can be remembered in
+  the Keychain (never in a file); elsewhere it is entered per session.
+  Username + password + 2FA is available as a fallback and is never saved.
+- Firewalls are tracked by serial number. If a firewall moves to another
+  NSM tenant, the next run finds it there and updates the company.
+- The firewalls need an **EXP backup schedule in NSM**. The app runs that
+  schedule on demand. A firewall with no schedule is skipped and listed in
+  the analysis notes. If a fresh backup does not arrive within 10 minutes,
+  NSM's newest existing backup is used and its date is noted.
+- Each run writes the NSM API exchange to `data/companies/<id>/` with
+  passwords, codes and tokens removed, for troubleshooting.
+- `NSM_BASE_URL` overrides the NSM address (for example
+  `https://nsm-eucentral.sonicwall.com`).
+
+## Native launcher (Windows / macOS)
+A small Go executable has the Python app built into it, so users can double-click it
+instead of running `python3 app.py`. It unpacks the app into a per-user folder,
+finds Python 3.7+ on the machine (`py -3`, `python`, `python3`, or the usual
+install locations), starts the web app and opens the browser. Python itself is
+still required. If it can't find Python, it tells you how to install it.
+
+Build (needs Go 1.21+):
+```
+./build.sh
+```
+| File | Platform |
+|---|---|
+| `dist/SonicWallAudit.exe` | Windows x64 |
+| `dist/SonicWallAudit-arm64.exe` | Windows on ARM |
+| `dist/SonicWallAudit-mac` | macOS universal (Apple Silicon + Intel) |
+
+Data (analyses, settings, `compliance_rules.json`) is stored in
+`%LOCALAPPDATA%\SonicWallAudit` on Windows and
+`~/Library/Application Support/SonicWallAudit` on macOS. Edits to
+`compliance_rules.json` there are kept. Options: `-data <folder>` to use another
+folder, and `-python <path>` (or `SONICWALL_AUDIT_PYTHON`) to choose a specific
+interpreter.
+
+The binaries aren't signed by a developer certificate. On macOS, right-click and
+choose **Open** the first time, or run `xattr -d com.apple.quarantine SonicWallAudit-mac`.
+On Windows, SmartScreen may ask you to click **More info → Run anyway**.
+
 ## Web app (recommended)
 ```
 python3 app.py

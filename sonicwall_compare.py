@@ -19,7 +19,11 @@ Audit checklist (per firewall):
     3. SSH management enabled + limited to 1 IP  (management access rules)
     4. External (WAN) management limited to 1-2 IPs
     5. Internal (LAN) management limited to 1-2 IPs
-    6. VLAN inventory vs expected roles
+    6. VPN auth via AD/Entra + MFA
+    7. No local VPN users without MFA (local accounts -> Entra)
+    8. Local password policy: 14+ characters with complexity
+    9. Brute-force lockout (VPN + admin login): max 10 attempts, 60+ min
+    plus VLAN inventory vs expected roles
        (Printers, Phones, ATM, Camera, IOT/HVAC/Postage, ASI/DCI, Fedline)
 """
 
@@ -54,6 +58,10 @@ DEFAULT_RULES = {
                    "the jumpbox that runs the Connect Secure agent"},
     "vpn": {"sslvpn_requires_mfa": True, "accepted_mfa": ["DUO", "Entra"],
             "accepted_directory": ["Active Directory", "LDAP", "Entra"]},
+    "password_policy": {"min_length": 14, "require_complexity": True,
+                        "min_character_classes": 3},
+    "login_lockout": {"required": True, "max_attempts": 10,
+                      "min_lockout_minutes": 60},
     "external_services": {"wan_inbound_any_source_is_red_flag": True,
                           "expected_open_listeners":
                           ["IKE", "SSL VPN", "SSLVPN", "SonicpointN", "NAT-T"]},
@@ -224,6 +232,8 @@ def extract(flat, source_name):
 
     # Local user accounts (built-in admin + any userObjId_N entries)
     cfg["local_users"] = parse_local_users(flat)
+    # Local account password policy (length / complexity / lockout)
+    cfg["pwd_policy"] = parse_password_policy(flat)
 
     # Zones
     for i in _iter_indexed(flat, "zoneObjId"):
@@ -496,14 +506,26 @@ def parse_local_users(flat):
     Directory (LDAP/AD/Entra) accounts are NOT in the EXP export.
 
     Each user dict: name, builtin, comment, enabled, admin,
-    vpn (True/False/None=unknown), member_of (list of group names).
+    vpn (True/False/None=unknown), member_of (list of group names),
+    mfa (True/False), mfa_via (how the second factor is enforced, or ""),
+    risk ("red" = enabled VPN user without MFA, "orange" = enabled admin
+    without MFA, "" = no MFA gap).
+
+    MFA for a LOCAL account can only come from the firewall itself: a SonicOS
+    one-time password (TOTP / email OTP) on the user or on a group they belong
+    to, or admin-login TOTP for the built-in admin. A DUO / RADIUS / Entra
+    integration does not protect local accounts, which log in against the
+    firewall's own user database with just a password.
     """
     def truthy(v):
         return str(v).lower() in ("1", "on", "yes", "true", "enabled")
 
+    otp_modes = {"1": "Email OTP", "2": "TOTP"}
+
     # user groups: name + privilege mask, so a user's PrivMask bits can be
-    # translated back to the group names they represent
-    mask2group = {}
+    # translated back to the group names they represent; plus the groups'
+    # one-time-password setting and whether the group grants VPN access
+    mask2group, group_otp, vpn_groups = {}, {}, set()
     for i in _iter_indexed(flat, "userGroupObjId"):
         gname = _g(flat, "userGroupObjId", i)
         try:
@@ -512,13 +534,39 @@ def parse_local_users(flat):
             m = 0
         if gname and m:
             mask2group[m] = gname
+        req = str(_g(flat, "userGroupOtpReq", i, "0") or "0")
+        if gname and req != "0":
+            group_otp[gname] = otp_modes.get(req, f"OTP mode {req}")
+        if gname and _g(flat, "userGroupObjVpnDestNet", i):
+            vpn_groups.add(gname)
 
     def is_admin_group(g):
         gl = g.lower()
         return "admin" in gl and "guest" not in gl
 
     def is_vpn_group(g):
-        return "sslvpn" in g.lower().replace(" ", "").replace("-", "")
+        return ("sslvpn" in g.lower().replace(" ", "").replace("-", "")
+                or g in vpn_groups)
+
+    # every local user is implicitly in these built-in groups, so an OTP
+    # requirement on them covers all local accounts
+    implicit_groups = ("Everyone", "Trusted Users")
+
+    def group_mfa(member_of):
+        for g in list(member_of) + [g for g in implicit_groups
+                                    if g not in member_of]:
+            if g in group_otp:
+                return f"{group_otp[g]} on group '{g}'"
+        return ""
+
+    def risk_of(u):
+        if not u["enabled"] or u["mfa"]:
+            return ""
+        if u["vpn"]:
+            return "red"
+        if u["admin"]:
+            return "orange"
+        return ""
 
     # explicit user -> group membership tables (key names vary by firmware;
     # mirror the addro_atomToGrp/addro_grpToGrp pattern used elsewhere)
@@ -534,6 +582,9 @@ def parse_local_users(flat):
     users = []
 
     # built-in administrator — always present, cannot be disabled
+    admin_totp = (truthy(flat.get("adminLoginOtpRequire", ""))
+                  or truthy(flat.get("adminObjTotpBindState", ""))
+                  or truthy(flat.get("adminOtpReq", "")))
     users.append({
         "name": flat.get("adminName", "") or "admin",
         "builtin": True,
@@ -542,6 +593,8 @@ def parse_local_users(flat):
         "admin": True,
         "vpn": None,                      # not recorded in the export
         "member_of": ["SonicWALL Administrators"],
+        "mfa": admin_totp,
+        "mfa_via": "admin login TOTP" if admin_totp else "",
     })
 
     # locally-created users (userObjId_N — not present on every firewall)
@@ -560,6 +613,11 @@ def parse_local_users(flat):
         disabled = (truthy(_g(flat, "userObjDisabled", i))
                     or str(_g(flat, "userObjEnabled", i, "on")).lower()
                     in ("off", "0", "no"))
+        # per-user one-time password (if the firmware records it), else
+        # inherited from a group the user belongs to
+        ureq = str(_g(flat, "userObjOtpReq", i, "0") or "0")
+        mfa_via = (f"{otp_modes.get(ureq, f'OTP mode {ureq}')} on the user"
+                   if ureq != "0" else group_mfa(member_of))
         users.append({
             "name": name,
             "builtin": False,
@@ -569,8 +627,165 @@ def parse_local_users(flat):
             "vpn": (any(is_vpn_group(g) for g in member_of)
                     or bool(_g(flat, "userObjVpnDestNet", i))),
             "member_of": member_of,
+            "mfa": bool(mfa_via),
+            "mfa_via": mfa_via,
         })
+    for u in users:
+        u["risk"] = risk_of(u)
     return users
+
+
+def parse_password_policy(flat):
+    """Firewall-wide password constraints for LOCAL accounts (DEVICE >
+    Settings > Administration > Login / Multiple Administrators > Password
+    constraints). None = the key is not in the export.
+
+    passwordComplexity: 0 = none, 1 = alphabetic + numeric, 2 = alphabetic +
+    numeric + symbolic. SonicOS 7 adds minimum counts per character class
+    (pwdUpperCaseNum / pwdLowerCaseNum / pwdDigitalNum / pwdSymbolicNum)."""
+    def num(k):
+        v = flat.get(k)
+        try:
+            return int(v) if v not in (None, "") else None
+        except ValueError:
+            return None
+
+    def on(k):
+        return str(flat.get(k, "")).lower() in ("1", "on", "yes", "true")
+
+    mode = num("passwordComplexity")
+    counts = {c: num(k) or 0 for c, k in (
+        ("upper", "pwdUpperCaseNum"), ("lower", "pwdLowerCaseNum"),
+        ("digit", "pwdDigitalNum"), ("symbol", "pwdSymbolicNum"))}
+    # character classes the policy actually forces into every password
+    classes = {c for c, n in counts.items() if n > 0}
+    if mode == 1:
+        classes |= {"letter", "digit"}
+    elif mode is not None and mode >= 2:
+        classes |= {"letter", "digit", "symbol"}
+    letters = {"upper", "lower", "letter"}
+    n_classes = len(classes - letters) + (
+        2 if {"upper", "lower"} <= classes else (1 if classes & letters
+                                                  else 0))
+    req = []
+    if mode == 1:
+        req.append("letters + numbers")
+    elif mode is not None and mode >= 2:
+        req.append("letters + numbers + symbols")
+    req += [f"{n} {c}" for c, n in counts.items() if n > 0]
+    return {
+        "present": "minPasswordLength" in flat,
+        "min_length": num("minPasswordLength"),
+        "complexity_mode": mode,
+        "counts": counts,
+        "n_classes": n_classes,         # 3+ of upper/lower/digit/symbol
+        "complexity": ", ".join(req) if req else "none",
+        "expiry_days": num("passwordUpdtPeriod"),
+        "history": num("passwordUniqueNum"),
+        "lockout": on("loginFailLockoutEnable"),
+        "acct_lockout": on("loginFailAcctLockoutEnable"),
+        "cli_attempts": num("loginAttemptCLI"),
+        "lockout_log": on("loginFailLockoutLog"),
+        "lockout_attempts": num("loginFailMaxRate"),
+        "lockout_window": num("loginFailDuration"),
+        "lockout_minutes": num("loginFailLockoutTime"),
+    }
+
+
+def password_policy_gaps(cfg):
+    """(ok, gaps, required_len): does the local password policy meet the
+    standard (password_policy.min_length, default 14, plus complexity)?
+    ok is None when the export carries no password constraints."""
+    R = RULES.get("password_policy", {})
+    need_len = int(R.get("min_length", 14))
+    need_cls = int(R.get("min_character_classes", 3))
+    p = cfg.get("pwd_policy") or {}
+    if not p.get("present"):
+        return None, ["password constraints not found in the export"], need_len
+    gaps = []
+    if (p["min_length"] or 0) < need_len:
+        gaps.append(f"minimum length {p['min_length']} (need {need_len}+)")
+    if R.get("require_complexity", True) and p["n_classes"] < need_cls:
+        gaps.append(f"complexity = {p['complexity']} (need {need_cls}+ of "
+                    "upper / lower / number / symbol)")
+    return not gaps, gaps, need_len
+
+
+def lockout_gaps(cfg):
+    """(ok, gaps, max_attempts, min_minutes): brute-force protection on the
+    Login Security lockout, which covers admin (management) AND user / SSL
+    VPN logins. ok is None when the export has no lockout settings."""
+    R = RULES.get("login_lockout", {})
+    mx = int(R.get("max_attempts", 10))
+    mn = int(R.get("min_lockout_minutes", 60))
+    p = cfg.get("pwd_policy") or {}
+    if p.get("lockout_attempts") is None and not p.get("lockout"):
+        return None, ["lockout settings not found in the export"], mx, mn
+    gaps = []
+    if not p["lockout"]:
+        gaps.append("lockout is OFF")
+    if (p["lockout_attempts"] or 0) > mx or not p["lockout_attempts"]:
+        gaps.append(f"{p['lockout_attempts']} failed attempts allowed "
+                    f"(max {mx})")
+    if (p["lockout_minutes"] or 0) < mn:
+        gaps.append(f"lockout lasts {p['lockout_minutes']} min "
+                    f"(need {mn}+)")
+    if p.get("cli_attempts") and p["cli_attempts"] > mx:
+        gaps.append(f"CLI allows {p['cli_attempts']} attempts (max {mx})")
+    return not gaps, gaps, mx, mn
+
+
+def lockout_text(cfg):
+    p = cfg.get("pwd_policy") or {}
+    if p.get("lockout_attempts") is None and not p.get("lockout"):
+        return "not in export"
+    return ((f"lockout {'ON' if p['lockout'] else 'OFF'}: "
+             f"{p['lockout_attempts']} failures in {p['lockout_window']} "
+             f"min -> locked {p['lockout_minutes']} min"))
+
+
+def password_policy_text(cfg):
+    p = cfg.get("pwd_policy") or {}
+    if not p.get("present"):
+        return "not in export"
+    return f"min length {p['min_length']}; complexity: {p['complexity']}"
+
+
+ADMIN_LOGIN_SERVICES = ("HTTPS Management", "HTTP Management",
+                        "SSH Management")
+
+
+def admin_mgmt_open_rules(cfg):
+    """Enabled WAN management rules (HTTPS / HTTP / SSH admin login) whose
+    source is Any, i.e. the admin login is reachable from the whole Internet.
+    Management limited to trusted (internal) zones or to specific external
+    IPs / ranges does not count."""
+    return [r for r in cfg.get("mgmt_rules", [])
+            if r["enabled"] == "1" and r["action"] == "Allow"
+            and r["src_zone"] == "WAN" and r["src_count"] is None
+            and r["service"].startswith(ADMIN_LOGIN_SERVICES)]
+
+
+def admin_mgmt_exposure_text(cfg):
+    rs = admin_mgmt_open_rules(cfg)
+    if not rs:
+        return ("admin login limited to trusted zones / specific IPs, so "
+                "MFA is not required")
+    return ("admin login open to the Internet: "
+            + ", ".join(sorted({r["service"] for r in rs})) + " from Any")
+
+
+def local_user_mfa_gaps(cfg):
+    """(vpn_no_mfa, admin_no_mfa, vpn_users): enabled local accounts with VPN
+    access and no MFA (red flag); enabled local admins (no VPN) without MFA,
+    counted only when admin login is open to the Internet (WAN from Any);
+    and every enabled local account with VPN access."""
+    users = [u for u in cfg.get("local_users", []) if u["enabled"]]
+    vpn_users = [u for u in users if u["vpn"]]
+    exposed = bool(admin_mgmt_open_rules(cfg))
+    return ([u for u in users if u.get("risk") == "red"],
+            [u for u in users if u.get("risk") == "orange" and exposed],
+            vpn_users)
 
 
 def parse_cfs_categories(flat):
@@ -1009,6 +1224,53 @@ def analyze(cfg):
             "); whether that server is backed by Active Directory / Entra ID "
             "cannot be seen in the export. Confirm it is.")
 
+    # Local user accounts: VPN / admin access without MFA (red flag)
+    lu_vpn_nomfa, lu_admin_nomfa, lu_vpn = local_user_mfa_gaps(cfg)
+
+    def _who(us):
+        return ", ".join(u["name"] + (" (admin)" if u["admin"] else "")
+                         for u in us)
+    if lu_vpn_nomfa:
+        add("HIGH",
+            "Local user(s) with VPN access and no MFA",
+            f"{len(lu_vpn_nomfa)} enabled local account(s) can log in to the "
+            f"VPN with a password only: {_who(lu_vpn_nomfa)}. Local accounts "
+            "bypass any directory/DUO/Entra MFA. Move remote access to Entra "
+            "ID (SAML) with MFA and remove VPN access from local accounts.")
+    elif lu_vpn:
+        add("LOW", "Local user(s) with VPN access (MFA via one-time password)",
+            f"{_who(lu_vpn)} — protected by SonicOS one-time passwords, but "
+            "still local accounts outside central identity. Prefer Entra ID "
+            "(SAML) for VPN users.")
+    if lu_admin_nomfa:
+        add("HIGH", "Local admin login open to the Internet without MFA",
+            f"Password-only local admin account(s): {_who(lu_admin_nomfa)}; "
+            f"{admin_mgmt_exposure_text(cfg)}. Limit WAN management to "
+            "specific IPs, or enable TOTP for these admin logins.")
+
+    # Local account password policy: 14+ characters with complexity
+    pw_ok, pw_gaps, pw_len = password_policy_gaps(cfg)
+    if pw_ok is False:
+        exposed = lu_vpn_nomfa + lu_admin_nomfa
+        add("HIGH" if exposed else "MEDIUM",
+            f"Local password policy below {pw_len} characters + complexity",
+            "Password constraints for local accounts: " + "; ".join(pw_gaps)
+            + "." + (f" These accounts rely on the password alone (no MFA): "
+                     f"{_who(exposed)}." if exposed else ""))
+
+    # Brute-force protection: login lockout (admin + user / SSL VPN logins)
+    lk_ok, lk_gaps, lk_max, lk_min = lockout_gaps(cfg)
+    lk_req = RULES.get("login_lockout", {}).get("required", True)
+    if lk_req and lk_ok is False:
+        internet = vpn_active or bool(admin_mgmt_open_rules(cfg))
+        add("HIGH" if internet else "MEDIUM",
+            "Brute-force lockout below standard (VPN / admin login)",
+            "; ".join(lk_gaps) + f". Standard: lock after at most {lk_max} "
+            f"failed logins, for at least {lk_min} minutes. The lockout "
+            "covers SSL VPN and admin logins"
+            + (" — SSL VPN / Internet-facing admin login is enabled here."
+               if internet else "."))
+
     # ---- checklist ----
     def status(ok, review=False):
         return "REVIEW" if review else ("PASS" if ok else "FAIL")
@@ -1052,6 +1314,20 @@ def analyze(cfg):
                 and (has_mfa or vpn["mfa_unverified"])),
          f"auth={vpn['auth_method']}; directory={vpn['directory']}; "
          f"MFA={vpn['mfa']}"),
+        ("7. No local VPN users without MFA (use Entra)",
+         status(not lu_vpn_nomfa, review=bool(lu_vpn) and not lu_vpn_nomfa),
+         (f"{len(lu_vpn_nomfa)} local VPN user(s) without MFA: "
+          + _who(lu_vpn_nomfa)) if lu_vpn_nomfa else
+         (f"{len(lu_vpn)} local VPN user(s), all with one-time passwords"
+          if lu_vpn else "no enabled local users with VPN access")),
+        (f"8. Local password policy: {pw_len}+ characters with complexity",
+         status(bool(pw_ok), review=pw_ok is None),
+         password_policy_text(cfg)
+         + ("" if pw_ok else " — " + "; ".join(pw_gaps))),
+        (f"9. Brute-force lockout: max {lk_max} attempts, {lk_min}+ min "
+         "(VPN + admin)",
+         status(bool(lk_ok), review=lk_ok is None or not lk_req),
+         lockout_text(cfg) + ("" if lk_ok else " — " + "; ".join(lk_gaps))),
     ]
 
     # 6. VLAN role coverage
@@ -1264,11 +1540,42 @@ def evaluate_compliance(cfg, union_cats, union_countries):
          "PASS" if ds == "ok" else ("WARN" if ds == "review" else "FAIL"),
          f"directory = {vpn['directory']}")
 
+    # Local accounts: VPN access must not be password-only (move to Entra);
+    # local admins should have a second factor too
+    lu_vpn_nomfa, lu_admin_nomfa, lu_vpn = local_user_mfa_gaps(cfg)
+    if lu_vpn_nomfa:
+        st_, det = "FAIL", ("no MFA: " + ", ".join(u["name"]
+                                                    for u in lu_vpn_nomfa))
+    elif lu_vpn:
+        st_, det = "WARN", ("local VPN user(s) with one-time passwords: "
+                            + ", ".join(u["name"] for u in lu_vpn)
+                            + " — move to Entra")
+    else:
+        st_, det = "PASS", "no enabled local users with VPN access"
+    rule("No local VPN users without MFA (use Entra)", st_, det)
+    rule("Local admins have MFA if admin login is open to the Internet",
+         "FAIL" if lu_admin_nomfa else "PASS",
+         ("password-only: " + ", ".join(u["name"] for u in lu_admin_nomfa)
+          + "; " + admin_mgmt_exposure_text(cfg))
+         if lu_admin_nomfa else admin_mgmt_exposure_text(cfg))
+    pw_ok, pw_gaps, pw_len = password_policy_gaps(cfg)
+    rule(f"Local password policy: {pw_len}+ characters with complexity",
+         "WARN" if pw_ok is None else ("PASS" if pw_ok else "FAIL"),
+         password_policy_text(cfg)
+         + ("" if pw_ok else " — " + "; ".join(pw_gaps)))
+    if R.get("login_lockout", {}).get("required", True):
+        lk_ok, lk_gaps, lk_max, lk_min = lockout_gaps(cfg)
+        rule(f"Brute-force lockout: max {lk_max} attempts, {lk_min}+ min "
+             "(VPN + admin)",
+             "WARN" if lk_ok is None else ("PASS" if lk_ok else "FAIL"),
+             lockout_text(cfg)
+             + ("" if lk_ok else " — " + "; ".join(lk_gaps)))
+
     # NSM management implemented: the fleet is managed centrally by NSM from
     # the RT Datacenter. On the firewall that is (1) the GMS/NSM management
     # channel switched on and (2) a management rule sourced from the
     # datacenter object (RT Datacenter, or its legacy 'GMS Addresses' name).
-    nsm_required = R.get("nsm", {}).get("required", True)
+    nsm_required = R.get("nsm", {}).get("required", False)
     dc_name = R["management"].get("external_mgmt_source", "RT Datacenter")
     nsm_rules = [r for r in mgmt if is_dc_rule(r)]
     nsm_missing = []
@@ -1276,12 +1583,13 @@ def evaluate_compliance(cfg, union_cats, union_countries):
         nsm_missing.append("GMS/NSM management = off")
     if not nsm_rules:
         nsm_missing.append(f"no management rule from {dc_name}")
-    rule(f"NSM management implemented ({dc_name})",
-         "NA" if not nsm_required else ("PASS" if not nsm_missing else "FAIL"),
-         "not required by policy" if not nsm_required else
-         ("; ".join(nsm_missing) if nsm_missing else
-          f"GMS/NSM management = on; {len(nsm_rules)} mgmt rule(s) from "
-          + ", ".join(sorted({r["src_obj"] for r in nsm_rules}))))
+    if nsm_required:            # off by default: no rule, no ticket
+        rule(f"NSM management implemented ({dc_name})",
+             "PASS" if not nsm_missing else "FAIL",
+             ("; ".join(nsm_missing) if nsm_missing else
+              f"GMS/NSM management = on; {len(nsm_rules)} mgmt rule(s) "
+              "from " + ", ".join(sorted({r["src_obj"]
+                                         for r in nsm_rules}))))
 
     # Consistency: match the strictest firewall
     if union_cats is not None:
@@ -1606,6 +1914,208 @@ def compliance(r):
 
 
 # ---------------------- differences report ----------------------
+def _perm_pills(u):
+    out = []
+    if u["admin"]:
+        out.append("<span class='pill orange'>admin</span>")
+    if u["vpn"]:
+        out.append("<span class='pill red'>VPN</span>" if u.get("risk") == "red"
+                   else "<span class='pill gray'>VPN</span>")
+    elif u["vpn"] is None:
+        out.append("<small class='muted'>VPN: not in export</small>")
+    return " ".join(out) or "<span class='muted'>user only</span>"
+
+
+def _mfa_cell(u, admin_exposed=True):
+    if u["mfa"]:
+        return f"<span class='pass'>yes</span> <small>{esc(u['mfa_via'])}</small>"
+    if not u["enabled"]:
+        return "<span class='muted'>none (account disabled)</span>"
+    if not (u["admin"] or u["vpn"]):
+        return "<span class='muted'>none</span>"
+    if u.get("risk") == "orange" and not admin_exposed:
+        return ("<span class='muted'>none</span> <small>OK: admin login is "
+                "not open to the Internet</small>")
+    return "<span class='fail'>NONE</span>"
+
+
+def _risk_cell(u, admin_exposed=True):
+    if u.get("risk") == "red":
+        return ("<span class='badge HIGH'>RED FLAG</span> <small>VPN with "
+                "password only, move to Entra</small>")
+    if u.get("risk") == "orange" and admin_exposed:
+        return ("<span class='badge HIGH'>FLAG</span> <small>admin login "
+                "open to the Internet, no MFA</small>")
+    if u["enabled"] and u["vpn"]:
+        return ("<span class='badge LOW'>LOCAL</span> <small>prefer "
+                "Entra</small>")
+    return "<span class='muted'>—</span>"
+
+
+def local_users_mfa_html(cfg, heading=True):
+    """Per-firewall table of local accounts: what they can do (admin / VPN /
+    groups), whether a second factor protects them, and a red flag on every
+    enabled local account that can VPN in with a password only."""
+    users = cfg.get("local_users", [])
+    vpn_nomfa, admin_nomfa, vpn_users = local_user_mfa_gaps(cfg)
+    exposed = bool(admin_mgmt_open_rules(cfg))
+    v = cfg["vpn"]
+    b = []
+    if heading:
+        b.append("<h3 style='margin-top:16px;font-size:14px'>Local users, "
+                 "permissions, MFA &amp; passwords</h3>")
+    if vpn_nomfa:
+        b.append("<div style='border-left:4px solid #c0392b;background:"
+                 "#fdecea;padding:10px 14px;margin:0 0 10px;font-size:13px'>"
+                 f"<b>RED FLAG:</b> {len(vpn_nomfa)} local account(s) can log "
+                 "in to the VPN with a <b>password only</b>: "
+                 + ", ".join(f"<b>{esc(u['name'])}</b>" for u in vpn_nomfa)
+                 + ". Local accounts bypass any DUO / RADIUS / Entra MFA on "
+                 "the firewall. Configure <b>Entra ID (SAML) with MFA</b> for "
+                 "VPN and remove VPN access from local accounts."
+                 + ("" if v["saml"] else " Entra / SAML is <b>not</b> "
+                    "configured on this firewall.")
+                 + "</div>")
+    if admin_nomfa:
+        b.append("<div style='border-left:4px solid #c0392b;background:"
+                 "#fdecea;padding:10px 14px;margin:0 0 10px;font-size:13px'>"
+                 "<b>FLAG:</b> " + esc(admin_mgmt_exposure_text(cfg))
+                 + ", and these local admin account(s) have no MFA: "
+                 + ", ".join(f"<b>{esc(u['name'])}</b>" for u in admin_nomfa)
+                 + ". Limit WAN management to specific IPs, or enable TOTP."
+                 "</div>")
+    else:
+        b.append("<p style='font-size:13px'><span class='pill green'>OK"
+                 "</span> Admin MFA: " + esc(admin_mgmt_exposure_text(cfg))
+                 + ".</p>")
+    if vpn_users and not vpn_nomfa:
+        b.append("<p style='font-size:13px'><span class='pill orange'>REVIEW"
+                 "</span> Local VPN users are protected by SonicOS one-time "
+                 "passwords, but should move to Entra ID.</p>")
+    if not users:
+        b.append("<p class='muted'>No local user accounts in this export.</p>")
+        return "".join(b)
+    b.append("<table><tr><th>User</th><th>Status</th><th>Permissions</th>"
+             "<th>Member of</th><th>MFA</th><th>Flag</th></tr>")
+    rank = {"red": 0, "orange": 1 if exposed else 2, "": 2}
+    for u in sorted(users, key=lambda x: (rank[x.get("risk", "")],
+                                          not x["builtin"],
+                                          x["name"].lower())):
+        nm = f"<b>{esc(u['name'])}</b>"
+        if u["builtin"]:
+            nm += " <span class='pill gray'>built-in</span>"
+        elif u["comment"]:
+            nm += f"<br><small>{esc(u['comment'])}</small>"
+        status = ("<span class='pill green'>enabled</span>" if u["enabled"]
+                  else "<span class='pill gray'>disabled</span>")
+        member = (", ".join(esc(g) for g in u["member_of"])
+                  or "<span class='muted'>—</span>")
+        cls = {"red": " class='r-red'",
+               "orange": " class='r-red'" if exposed else ""}.get(
+            u.get("risk", ""), "")
+        b.append(f"<tr{cls}><td>{nm}</td><td>{status}</td>"
+                 f"<td>{_perm_pills(u)}</td><td>{member}</td>"
+                 f"<td>{_mfa_cell(u, exposed)}</td>"
+                 f"<td>{_risk_cell(u, exposed)}</td></tr>")
+    b.append("</table><small>Only accounts stored on the firewall are listed; "
+             "directory (AD / Entra) accounts are not in the EXP export. MFA "
+             "for a local account can only come from a SonicOS one-time "
+             "password on the user or one of its groups (or admin-login TOTP "
+             "for the built-in admin).</small>")
+    b.append(password_policy_html(cfg))
+    return "".join(b)
+
+
+def password_policy_html(cfg):
+    """Local-account password constraints vs. the standard (14+ chars with
+    complexity by default)."""
+    p = cfg.get("pwd_policy") or {}
+    ok, gaps, need_len = password_policy_gaps(cfg)
+    b = ["<p style='margin:14px 0 6px'><b>Local account password policy</b> "
+         f"<small>(standard: {need_len}+ characters with complexity)</small> "]
+    b.append("<span class='pill green'>PASS</span>" if ok else
+             "<span class='pill orange'>NOT IN EXPORT</span>" if ok is None
+             else "<span class='pill red'>FAIL</span>")
+    b.append("</p>")
+    if ok is None:
+        b.append("<p class='muted'>The export has no password constraints; "
+                 "check DEVICE &gt; Settings &gt; Administration.</p>")
+        return "".join(b)
+
+    def good(v, txt):
+        return f"<span class='{'pass' if v else 'fail'}'>{esc(txt)}</span>"
+    n_ok = (p["min_length"] or 0) >= need_len
+    c_ok = not any(g.startswith("complexity") for g in gaps)
+    cnt = p["counts"]
+    b.append(
+        "<table><tr><th>Setting</th><th>Value</th></tr>"
+        f"<tr><td>Minimum password length</td><td>"
+        f"{good(n_ok, p['min_length'])} <small>need {need_len}+</small>"
+        "</td></tr>"
+        f"<tr><td>Complexity</td><td>{good(c_ok, p['complexity'])} "
+        f"<small>{p['n_classes']} character class(es) required — need "
+        f"{RULES.get('password_policy', {}).get('min_character_classes', 3)}+ "
+        "of upper / lower / number / symbol</small></td></tr>"
+        "<tr><td>Minimum upper / lower / number / symbol</td><td>"
+        f"{cnt['upper']} / {cnt['lower']} / {cnt['digit']} / "
+        f"{cnt['symbol']}</td></tr>"
+        "<tr><td>Password expiry</td><td>"
+        + (f"{p['expiry_days']} days" if p["expiry_days"] else
+           "<span class='muted'>never</span>") + "</td></tr>"
+        "<tr><td>Password history (can't reuse last)</td><td>"
+        + (str(p["history"]) if p["history"] else
+           "<span class='muted'>not enforced</span>") + "</td></tr>"
+        "</table>")
+    b.append(lockout_html(cfg))
+    return "".join(b)
+
+
+def lockout_html(cfg):
+    """Brute-force protection (Login Security lockout) — covers admin /
+    management logins and user / SSL VPN logins."""
+    p = cfg.get("pwd_policy") or {}
+    ok, gaps, mx, mn = lockout_gaps(cfg)
+    b = ["<p style='margin:14px 0 6px'><b>Brute-force lockout (SSL VPN + "
+         f"admin login)</b> <small>(standard: lock after max {mx} failed "
+         f"attempts, for {mn}+ minutes)</small> "]
+    b.append("<span class='pill green'>PASS</span>" if ok else
+             "<span class='pill orange'>NOT IN EXPORT</span>" if ok is None
+             else "<span class='pill red'>FAIL</span>")
+    b.append("</p>")
+    if ok is None:
+        b.append("<p class='muted'>The export has no lockout settings; check "
+                 "DEVICE &gt; Settings &gt; Administration &gt; Login "
+                 "Security.</p>")
+        return "".join(b)
+
+    def good(v, txt):
+        return f"<span class='{'pass' if v else 'fail'}'>{esc(txt)}</span>"
+    att, mins, cli = (p["lockout_attempts"], p["lockout_minutes"],
+                      p["cli_attempts"])
+    b.append(
+        "<table><tr><th>Setting</th><th>Value</th></tr>"
+        "<tr><td>Administrator / user lockout <small>(admin, SSL VPN and "
+        "user logins)</small></td><td>"
+        + good(p["lockout"], "ON" if p["lockout"] else "OFF") + "</td></tr>"
+        "<tr><td>Failed attempts before lockout</td><td>"
+        + good(bool(att) and att <= mx, att)
+        + f" <small>within {p['lockout_window']} min — max {mx}</small>"
+        "</td></tr>"
+        "<tr><td>Lockout period</td><td>"
+        + good((mins or 0) >= mn, f"{mins} min")
+        + f" <small>need {mn}+ min</small></td></tr>"
+        "<tr><td>Local administrator account lockout</td><td>"
+        + good(p["acct_lockout"], "on" if p["acct_lockout"] else "off")
+        + "</td></tr>"
+        "<tr><td>Max login attempts through CLI (SSH)</td><td>"
+        + (good(cli <= mx, cli) if cli else "<span class='muted'>—</span>")
+        + "</td></tr>"
+        "<tr><td>Log lockout events</td><td>"
+        + ("on" if p["lockout_log"] else "<span class='muted'>off</span>")
+        + "</td></tr></table>")
+    return "".join(b)
+
+
 def build_differences(configs):
     b = []
 
@@ -1979,45 +2489,123 @@ def build_differences(configs):
                  + "".join(f"<td{cls}>{esc(v)}</td>" for v in vals) + "</tr>")
     b.append("</table>")
 
-    # Local user accounts
-    b.append("<h2>Local users</h2>"
-             "<small>User accounts stored on the firewall itself — enabled "
-             "state, management (admin) login, VPN access and group "
-             "membership. Directory (LDAP/AD/Entra) accounts are not part of "
-             "the EXP export.</small>")
+    # Local user accounts: permissions + MFA, side by side then per firewall
+    b.append("<h2>Local users, permissions, MFA &amp; passwords</h2>"
+             "<small>Accounts stored on the firewall itself. A local account "
+             "with VPN access and no MFA is a <b>red flag</b>: it bypasses any "
+             "DUO / RADIUS / Entra MFA, so VPN users should come from Entra "
+             "ID (SAML) instead. Directory (AD / Entra) accounts are not part "
+             "of the EXP export.</small>"
+             "<table><tr><th>Item</th>"
+             + "".join(f"<th>{esc(label(c))}</th>" for c in configs) + "</tr>")
 
-    def yn(v, yes="yes", no="no"):
-        if v is None:
-            return "<span class='muted'>—</span>"
-        return (f"<span class='pill green'>{yes}</span>" if v
-                else f"<span class='muted'>{no}</span>")
+    def _names(us):
+        return ", ".join(esc(u["name"]) for u in us)
+
+    def _val_cell(v, ok):
+        txt = esc(v if v is not None else "not in export")
+        return (f"<span class='{'pass' if ok else 'fail'}'>{txt}</span>",
+                txt)
+
+    def _lk_cell(c):
+        ok, gaps, _, _ = lockout_gaps(c)
+        txt = esc(lockout_text(c))
+        if ok is None:
+            return (f"<span class='review'>{txt}</span>", txt)
+        return (f"<span class='{'pass' if ok else 'fail'}'>"
+                f"{'PASS' if ok else 'FAIL'}</span>"
+                + ("" if ok else f" <small>{esc('; '.join(gaps))}</small>"),
+                txt)
+
+    def _pw_cell(c):
+        ok, gaps, _ = password_policy_gaps(c)
+        txt = esc(password_policy_text(c))
+        if ok is None:
+            return (f"<span class='review'>{txt}</span>", txt)
+        cls = "pass" if ok else "fail"
+        return (f"<span class='{cls}'>{'PASS' if ok else 'FAIL'}</span> "
+                f"<small>{txt}</small>", txt)
+
+    def _count_cell(us, bad):
+        if not us:
+            return "<span class='pass'>0</span>" if bad else "0"
+        n = f"<b>{len(us)}</b>: {_names(us)}"
+        return f"<span class='fail'>{n}</span>" if bad else n
+
+    lrows = []
+    for c in configs:
+        lus = c.get("local_users", [])
+        enabled = [u for u in lus if u["enabled"]]
+        vpn_nomfa, admin_nomfa, vpn_users = local_user_mfa_gaps(c)
+        admins = [u for u in enabled if u["admin"]]
+        open_r = admin_mgmt_open_rules(c)
+        pp = c["pwd_policy"]
+        pw_len = password_policy_gaps(c)[2]
+        _, _, lk_max, lk_min = lockout_gaps(c)
+        lrows.append({
+            "Local accounts (enabled / total)":
+                (f"{len(enabled)} / {len(lus)}", f"{len(enabled)}/{len(lus)}"),
+            "Local accounts with admin access":
+                (_count_cell(admins, False), _names(admins)),
+            "Local accounts with VPN access":
+                (_count_cell(vpn_users, False), _names(vpn_users)),
+            "<b>VPN access without MFA</b> (red flag)":
+                ((f"<span class='pill red'>RED FLAG</span> "
+                  f"{_count_cell(vpn_nomfa, True)}") if vpn_nomfa
+                 else "<span class='pass'>none</span>", _names(vpn_nomfa)),
+            "Admin login open to the Internet (WAN from Any)":
+                ((f"<span class='fail'>yes</span> <small>"
+                  + esc(", ".join(sorted({r["service"] for r in open_r})))
+                  + "</small>") if open_r else
+                 "<span class='pass'>no</span> <small>trusted zones / "
+                 "specific IPs only</small>", str(bool(open_r))),
+            "Admin without MFA <small>(flagged only if login is open to "
+            "the Internet)</small>":
+                ((f"<span class='pill red'>FLAG</span> "
+                  f"{_count_cell(admin_nomfa, True)}") if admin_nomfa
+                 else "<span class='pass'>OK</span>", _names(admin_nomfa)),
+            "Built-in admin login TOTP":
+                ("<span class='pass'>on</span>" if c["vpn"]["admin_totp"]
+                 else ("<span class='fail'>off</span>" if open_r else
+                       "<span class='muted'>off</span> <small>(not required)"
+                       "</small>"),
+                 str(c["vpn"]["admin_totp"])),
+            f"Local password policy ({password_policy_gaps(c)[2]}+ chars, "
+            "complexity)":
+                _pw_cell(c),
+            "&nbsp;&nbsp;Minimum password length":
+                _val_cell(pp["min_length"], (pp["min_length"] or 0) >= pw_len),
+            "&nbsp;&nbsp;Complexity":
+                _val_cell(pp["complexity"], not any(
+                    g.startswith("complexity")
+                    for g in password_policy_gaps(c)[1])),
+            f"Brute-force lockout (max {lk_max} attempts, {lk_min}+ min; "
+            "SSL VPN + admin)":
+                _lk_cell(c),
+            "&nbsp;&nbsp;Lockout enabled":
+                _val_cell("ON" if pp["lockout"] else "OFF", pp["lockout"]),
+            "&nbsp;&nbsp;Failed attempts before lockout":
+                _val_cell(f"{pp['lockout_attempts']} in "
+                          f"{pp['lockout_window']} min",
+                          bool(pp["lockout_attempts"])
+                          and pp["lockout_attempts"] <= lk_max),
+            "&nbsp;&nbsp;Lockout period":
+                _val_cell(f"{pp['lockout_minutes']} min",
+                          (pp["lockout_minutes"] or 0) >= lk_min),
+            "Entra ID / SAML configured":
+                ("<span class='pass'>yes</span>" if c["vpn"]["saml"]
+                 else "<span class='fail'>no</span>", str(c["vpn"]["saml"])),
+        })
+    for key in lrows[0] if lrows else []:
+        cells = [r[key] for r in lrows]
+        cls = " class='diff'" if len({k for _, k in cells}) > 1 else ""
+        b.append(f"<tr><td>{key}</td>"
+                 + "".join(f"<td{cls}>{h}</td>" for h, _ in cells) + "</tr>")
+    b.append("</table>")
 
     for c in configs:
-        users = c.get("local_users", [])
-        b.append(f"<div class='card'><h3>{esc(label(c))}</h3>")
-        if not users:
-            b.append("<p class='muted'>No local user accounts in this "
-                     "export.</p></div>")
-            continue
-        b.append("<table><tr><th>User</th><th>Status</th>"
-                 "<th>Admin / mgmt login</th><th>VPN access</th>"
-                 "<th>Member of</th></tr>")
-        for u in sorted(users, key=lambda x: (not x["builtin"],
-                                              x["name"].lower())):
-            nm = f"<b>{esc(u['name'])}</b>"
-            if u["builtin"]:
-                nm += " <span class='pill gray'>built-in</span>"
-            elif u["comment"]:
-                nm += f"<br><small>{esc(u['comment'])}</small>"
-            status = ("<span class='pill green'>enabled</span>" if u["enabled"]
-                      else "<span class='pill red'>disabled</span>")
-            admin = yn(u["admin"], yes="yes")
-            vpn = yn(u["vpn"], yes="yes")
-            member = (", ".join(esc(g) for g in u["member_of"])
-                      or "<span class='muted'>—</span>")
-            b.append(f"<tr><td>{nm}</td><td>{status}</td>"
-                     f"<td>{admin}</td><td>{vpn}</td><td>{member}</td></tr>")
-        b.append("</table></div>")
+        b.append(f"<div class='card'><h3>{esc(label(c))}</h3>"
+                 + local_users_mfa_html(c, heading=False) + "</div>")
 
     # Licenses & VPN license counts
     b.append("<h2>Security &amp; VPN licenses</h2>"
@@ -2259,6 +2847,9 @@ def build_findings(configs):
                  "</td></tr>"
                  f"<tr><td><b>MFA in use</b></td><td><b>{esc(v['mfa'])}</b>"
                  "</td></tr></table>")
+
+        # Local user accounts: permissions + MFA (VPN w/o MFA = red flag)
+        b.append(local_users_mfa_html(cfg))
 
         # VPN user isolation & access — verify: isolated from each other,
         # but able to reach LAN + specific resources
@@ -3328,6 +3919,163 @@ def remediation_items(cfg, union_cats, union_countries,
             "AC-2 (Account Management); CIS Control 6 (Access Control "
             "Management).")
 
+    # Local user accounts with VPN / admin access
+    lu_vpn_nomfa, lu_admin_nomfa, lu_vpn = local_user_mfa_gaps(cfg)
+
+    def _user_line(u):
+        perms = [p for p, on in (("admin", u["admin"]), ("VPN", u["vpn"]))
+                 if on]
+        return (f"{u['name']}  [{' + '.join(perms) or 'user'}; groups: "
+                f"{', '.join(u['member_of']) or '—'}"
+                + (f"; MFA: {u['mfa_via']}" if u["mfa"] else "; MFA: NONE")
+                + "]" + (f"  — {u['comment']}" if u["comment"] else ""))
+    entra_steps = [
+        "  1. Configure Entra ID SAML for SSL VPN: in Entra, add the",
+        "     SonicWall SSL VPN enterprise app with Conditional Access",
+        "     requiring MFA; on the firewall, DEVICE > Users > Settings >",
+        "     SAML / SSO, add Entra as the identity provider and apply it",
+        "     to the SSL VPN portal / user domain.",
+        "  2. Give each person below an Entra account in the VPN access",
+        "     group, and confirm they can connect through Entra.",
+        "  3. Remove VPN access from the local account(s): DEVICE > Users",
+        "     > Local Users & Groups > edit the user > Groups, remove",
+        "     'SSLVPN Services' and clear VPN Access networks. Delete or",
+        "     disable accounts that are no longer needed.",
+        "",
+        "INTERIM (until Entra is live): set One-time passwords = TOTP on",
+        "the user / the SSL VPN Services group so no VPN login is",
+        "password-only.",
+        "",
+        "(Confirm the exact menu path for your SonicOS build.)"]
+    if lu_vpn_nomfa:
+        add("HIGH", "Local VPN users",
+            f"Move VPN access for {len(lu_vpn_nomfa)} local account(s) with "
+            "NO MFA to Entra ID, then remove their local VPN access:",
+            "Local firewall accounts log in to the VPN with a password only. "
+            "They bypass any directory / DUO / Entra MFA configured on the "
+            "firewall, are not disabled when someone leaves, and are a "
+            "common way in after a credential leak. Entra ID with "
+            "Conditional Access gives MFA, central deprovisioning and "
+            "sign-in logging.",
+            "FFIEC Authentication guidance (2021); PCI DSS v4.0 Req 8.4.2 & "
+            "8.5 (MFA for remote access); NIST SP 800-53 IA-2(1), AC-2; CIS "
+            "Control 6.",
+            [_user_line(u) for u in lu_vpn_nomfa] + [""] + entra_steps)
+    elif lu_vpn:
+        add("LOW", "Local VPN users",
+            "Move VPN access for these local accounts (protected by SonicOS "
+            "one-time passwords) to Entra ID:",
+            "The second factor is in place, but local accounts sit outside "
+            "central identity: no Conditional Access, no automatic "
+            "deprovisioning, no central sign-in log.",
+            "NIST SP 800-53 AC-2 (Account Management); CIS Control 6; FFIEC "
+            "Information Security (access management).",
+            [_user_line(u) for u in lu_vpn] + [""] + entra_steps[:11]
+            + ["", entra_steps[-1]])
+    if lu_admin_nomfa:
+        open_rules = admin_mgmt_open_rules(cfg)
+        add("HIGH", "Local admin MFA",
+            "The admin login is reachable from the whole Internet and these "
+            "local admin account(s) have no MFA. Restrict WAN management to "
+            "specific IPs, or add a second factor:",
+            "Anyone on the Internet can try these passwords against the "
+            "firewall's admin login (shared logins, former staff, leaked "
+            "credentials). Limiting management to known IPs removes that "
+            "exposure; MFA stops a stolen password from being enough.",
+            "PCI DSS v4.0 Req 8.4.1 (MFA for administrative access); NIST SP "
+            "800-53 IA-2(1); CIS Control 6.5.",
+            [_user_line(u) for u in lu_admin_nomfa] + [
+                "",
+                "Open to the Internet:"]
+            + [f"  {r['service']}  WAN -> {r['dst_zone']}  from "
+               f"{r['src_desc']}" for r in open_rules] + [
+                "",
+                "  - Preferred: change the source of the WAN management",
+                "    rule(s) above to the specific admin IPs / ranges",
+                "    (then MFA on admin login is not required).",
+                "  OR add MFA:",
+                "  - Built-in admin: DEVICE > Settings > Administration >",
+                "    enable TOTP / one-time password for admin login.",
+                "  - Other local admins: DEVICE > Users > Local Users &",
+                "    Groups > edit the user (or admin group) > One-time",
+                "    passwords: TOTP.",
+                "  - Replace shared logins with named accounts; disable or",
+                "    delete admin accounts that are no longer used."])
+
+    pw_ok, pw_gaps, pw_len = password_policy_gaps(cfg)
+    if pw_ok is False:
+        p = cfg["pwd_policy"]
+        exposed = lu_vpn_nomfa + lu_admin_nomfa
+        add("HIGH" if exposed else "MEDIUM", "Local password policy",
+            f"Raise the local-account password policy to at least {pw_len} "
+            "characters with complexity:",
+            "Firewall-local accounts (admins, VPN users) are protected only "
+            "by the firewall's own password rules. Short or simple passwords "
+            "fall quickly to guessing and credential-stuffing, especially on "
+            "an Internet-facing VPN or admin login."
+            + (" Here some of those accounts have no MFA either, so the "
+               "password is the only thing protecting them."
+               if exposed else ""),
+            "PCI DSS v4.0 Req 8.3.6 (12+ characters, letters and numbers); "
+            "NIST SP 800-53 IA-5(1); CIS Control 5.2; FFIEC Authentication "
+            "guidance (2021); client standard: "
+            f"{pw_len}+ characters with complexity.",
+            [f"Current: {password_policy_text(cfg)}"]
+            + [f"Gap: {g}" for g in pw_gaps]
+            + [f"Password expiry: "
+               + (f"{p['expiry_days']} days" if p["expiry_days"] else "never"),
+               f"Password history: "
+               + (f"last {p['history']}" if p["history"] else "not enforced"),
+               "",
+               "  1. DEVICE > Settings > Administration > Login / Multiple",
+               "     Administrators > Password constraints:",
+               f"       - Minimum password length: {pw_len}",
+               "       - Complexity: require upper case, lower case, number",
+               "         and symbol (at least 1 of each)",
+               "       - Apply the constraints to all account types (admin,",
+               "         other admins, users).",
+               "  2. Have every local account set a new password so the new",
+               "     rules apply to it (existing passwords are not rechecked).",
+               "",
+               ("Better still: move these people to Entra ID and remove the "
+                "local accounts (see 'Local VPN users').") if lu_vpn else
+               "(Confirm the exact menu path for your SonicOS build.)"])
+
+    lk_ok, lk_gaps, lk_max, lk_min = lockout_gaps(cfg)
+    if RULES.get("login_lockout", {}).get("required", True) and lk_ok is False:
+        p = cfg["pwd_policy"]
+        vpn = cfg["vpn"]
+        internet = (vpn["sslvpn"] or vpn["l2tp"]
+                    or bool(admin_mgmt_open_rules(cfg)))
+        add("HIGH" if internet else "MEDIUM", "Brute-force lockout",
+            f"Lock out logins after at most {lk_max} failed attempts, for at "
+            f"least {lk_min} minutes (covers SSL VPN and admin logins):",
+            "Without a lockout, or with a short one, an attacker can keep "
+            "guessing passwords against the SSL VPN portal and the admin "
+            "login. A lockout of an hour after a handful of failures makes "
+            "password guessing impractical.",
+            "NIST SP 800-53 AC-7 (Unsuccessful Logon Attempts); PCI DSS v4.0 "
+            "Req 8.3.4 (lock after no more than 10 attempts, for at least "
+            "30 minutes); CIS Control 6; client standard: max "
+            f"{lk_max} attempts, {lk_min}+ minute lockout.",
+            [f"Current: {lockout_text(cfg)}"]
+            + [f"Gap: {g}" for g in lk_gaps]
+            + [f"Local account lockout: "
+               + ("on" if p.get("acct_lockout") else "off"),
+               f"Max CLI login attempts: {p.get('cli_attempts')}",
+               f"Log lockouts: {'on' if p.get('lockout_log') else 'off'}",
+               "",
+               "  1. DEVICE > Settings > Administration > Login Security:",
+               "       - Enable administrator/user lockout: ON",
+               f"       - Failed login attempts before lockout: {lk_max} or "
+               "fewer",
+               f"       - Lockout period (minutes): {lk_min} or more",
+               "       - Local administrator account lockout: ON",
+               f"       - Max login attempts through CLI: {lk_max} or fewer",
+               "       - Log lockout events: ON",
+               "",
+               "(Confirm the exact menu path for your SonicOS build.)"])
+
     def with_provenance(items, blockers):
         out = []
         for it in items:
@@ -3388,6 +4136,40 @@ def _remediation_sets(configs):
             branch_nets)
 
 
+def task_anchor(fw_index, task_no):
+    """Id of a task card on the Remediation report (shared by the summary's
+    links): firewall position in the analysis + task number."""
+    return f"fw{fw_index + 1}-task{task_no}"
+
+
+# Summary report: a fix-matrix / task link opens the Remediation report at
+# that ticket. Inside the web app (or an exported file) the report sits in a
+# frame, so ask the parent page to switch tabs; opened on its own, follow the
+# plain link to remediation.html#anchor.
+GOTO_SCRIPT = """<style>a.goto{color:inherit;text-decoration:none;
+border-bottom:1px dotted #8a97a4;cursor:pointer}
+a.goto:hover{color:#0b5cad;border-bottom-color:#0b5cad}
+td.fail a.goto{color:#c0392b;border:0}</style><script>
+document.addEventListener('click',function(e){
+var a=e.target.closest&&e.target.closest('a.goto');if(!a)return;
+if(window.parent&&window.parent!==window){e.preventDefault();
+window.parent.postMessage({type:'sw-goto',report:'remediation',
+anchor:a.dataset.a},'*');}});
+</script>"""
+
+# Remediation report: scroll to and flash the task named in the URL hash,
+# or by the parent page via window.swGoto(id).
+ANCHOR_SCRIPT = """<style>.task.hl{box-shadow:0 0 0 3px #0b5cad;
+transition:box-shadow .3s}</style><script>
+window.swGoto=function(id){var el=document.getElementById(id);if(!el)return;
+el.scrollIntoView({behavior:'smooth',block:'start'});el.classList.add('hl');
+setTimeout(function(){el.classList.remove('hl');},2500);};
+function swHash(){if(location.hash)window.swGoto(location.hash.slice(1));}
+window.addEventListener('hashchange',swHash);
+window.addEventListener('load',swHash);
+</script>"""
+
+
 def build_remediation_summary(configs):
     """One-page overview of the remediation work: per-firewall task counts,
     a fix matrix (fixes every firewall shares vs. one-offs) and a compact
@@ -3424,6 +4206,16 @@ def build_remediation_summary(configs):
              f"<td><b>{total_all}</b></td><td></td></tr></table>")
 
     # ---- fix matrix: which firewalls need each fix ----
+    # anchor of each task's ticket card on the Remediation report
+    first_task = {}                  # (fw index, area) -> first task anchor
+    for fi, (c, items) in enumerate(per):
+        for n, it in enumerate(items, 1):
+            first_task.setdefault((fi, it["area"]), task_anchor(fi, n))
+
+    def goto(anchor, inner, title=""):
+        return (f"<a class='goto' href='remediation.html#{anchor}' "
+                f"data-a='{anchor}' title='{esc(title)}'>{inner}</a>")
+
     areas = {}
     for c, items in per:
         for it in items:
@@ -3442,24 +4234,32 @@ def build_remediation_summary(configs):
                               key=lambda kv: (order[kv[1]["pri"]],
                                               kv[0].lower())):
             cells = ""
-            for c in configs:
+            for fi, c in enumerate(configs):
                 n = a["fws"].get(c["fw_name"], 0)
-                cells += ("<td class='fail'>&#10006;"
-                          + (f" &times;{n}" if n > 1 else "") + "</td>"
+                cells += ("<td class='fail'>" + goto(
+                    first_task[(fi, area)],
+                    "&#10006;" + (f" &times;{n}" if n > 1 else ""),
+                    f"Open the {area} ticket for {c['fw_name']}") + "</td>"
                           if n else "<td class='pass'>&#10004;</td>")
+            first_fw = next(fi for fi, c in enumerate(configs)
+                            if c["fw_name"] in a["fws"])
             nf = len(a["fws"])
             scope = ("all firewalls" if nf == len(configs)
                      else f"{nf} of {len(configs)}")
-            b.append(f"<tr><td>{esc(area)}</td><td><span class='pill "
+            b.append(f"<tr><td>"
+                     + goto(first_task[(first_fw, area)], esc(area),
+                            f"Open the {area} ticket")
+                     + "</td><td><span class='pill "
                      f"{PRI_COLOR[a['pri']]}'>{a['pri']}</span></td>"
                      f"{cells}<td>{scope}</td></tr>")
         b.append("</table><p class='muted'><small>&#10006; = fix needed on "
                  "that firewall (&times;n = several tasks in that area); "
-                 "&#10004; = not needed.</small></p>")
+                 "&#10004; = not needed. Click a fix or a &#10006; to open "
+                 "that ticket.</small></p>")
 
     # ---- compact task list per firewall ----
     b.append("<h2>Tasks per firewall</h2>")
-    for c, items in per:
+    for fi, (c, items) in enumerate(per):
         b.append(f"<div class='card'><h3>{esc(label(c))}</h3>")
         if not items:
             b.append("<p class='pass'>&#10004; No remediation required."
@@ -3470,9 +4270,12 @@ def build_remediation_summary(configs):
         for n, it in enumerate(items, 1):
             b.append(f"<tr><td>{n}</td><td><span class='pill "
                      f"{PRI_COLOR[it['pri']]}'>{it['pri']}</span></td>"
-                     f"<td><b>{esc(it['area'])}</b></td>"
+                     "<td>" + goto(task_anchor(fi, n),
+                                   f"<b>{esc(it['area'])}</b>",
+                                   "Open this ticket") + "</td>"
                      f"<td>{esc(it['action'].rstrip(': '))}</td></tr>")
         b.append("</table></div>")
+    b.append(GOTO_SCRIPT)
 
     return _page("SonicWall Remediation Summary",
                  "Every fix per firewall at a glance — counts, shared fixes "
@@ -3537,8 +4340,9 @@ def build_remediation(configs):
                          "border-radius:8px;padding:13px 15px;color:#20303f'>"
                          + esc("\n".join(it["lines"])) + "</pre>")
             b.append(
-                "<div style='margin:20px 0 0;border:1px solid #e0e5ea;"
-                "border-radius:10px;overflow:hidden'>"
+                f"<div id='{task_anchor(idx, n)}' class='task' "
+                "style='margin:20px 0 0;border:1px solid #e0e5ea;"
+                "border-radius:10px;overflow:hidden;scroll-margin-top:72px'>"
                 f"<div style='padding:12px 16px;background:{tint};"
                 f"border-left:6px solid {bar}'>"
                 "<table style='border:0;background:none;box-shadow:none;"
@@ -3596,6 +4400,7 @@ def build_remediation(configs):
             f"<span id='title{idx}' style='display:none'>{esc(title)}</span>"
             f"<span id='fname{idx}' style='display:none'>{esc(fname)}</span>"
             "</div></div>")  # close inner content + .card
+    b.append(ANCHOR_SCRIPT)
     b.append("""<script>
 function copyTicket(i){var t=document.getElementById('tick'+i);
 if(navigator.clipboard&&navigator.clipboard.writeText){
